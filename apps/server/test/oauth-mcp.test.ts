@@ -591,6 +591,14 @@ describe("MCP", () => {
       "clear_reconciliation_lines",
       "flag_reconciliation_item",
       "resolve_reconciliation_flag",
+      "get_cash_forecast",
+      "list_forecast_scenarios",
+      "list_planned_items",
+      "create_forecast_scenario",
+      "save_planned_item",
+      "archive_planned_item",
+      "set_forecast_override",
+      "propose_owner_draw",
     ])
       expect(names).toContain(n);
     for (const forbidden of ["approve", "reject", "void", "reverse", "delete", "lock"])

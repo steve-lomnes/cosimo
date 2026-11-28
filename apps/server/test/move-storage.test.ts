@@ -263,13 +263,24 @@ describe.skipIf(DB_MODE !== "sqld")("move-storage to sqld namespaces", () => {
   test("moves a sample instance losslessly", async () => {
     const { config, orgIds } = await sourceInstance();
     const systemName = `sysmove${Date.now()}${Math.random().toString(36).slice(2, 6)}`;
-    const r = await moveStorage(config, { to: "libsql", libsql: libsql(), systemName, fetchImpl: noServer });
-    expect(r.system.url.startsWith("http")).toBe(true);
-    const target = structuredClone(config);
-    target.database.mode = "libsql";
-    target.database.libsql_admin_url = libsql().adminUrl;
-    target.database.libsql_base_url = libsql().baseUrl;
-    await assertMoved(config, orgIds, r, target);
+    const real = new LibsqlNamespaceProvisioner(libsql());
+    try {
+      const r = await moveStorage(config, {
+        to: "libsql",
+        libsql: libsql(),
+        systemName,
+        fetchImpl: noServer,
+      });
+      expect(r.system.url.startsWith("http")).toBe(true);
+      const target = structuredClone(config);
+      target.database.mode = "libsql";
+      target.database.libsql_admin_url = libsql().adminUrl;
+      target.database.libsql_base_url = libsql().baseUrl;
+      await assertMoved(config, orgIds, r, target);
+    } finally {
+      // Drop the namespaces so they don't pile up on the server.
+      await Promise.allSettled([systemName, ...orgIds.map(dbNameForOrg)].map((n) => real.destroyNamed(n)));
+    }
   });
 
   test("refuses a namespace that already has tables", async () => {
@@ -288,14 +299,18 @@ describe.skipIf(DB_MODE !== "sqld")("move-storage to sqld namespaces", () => {
       create: (id) => real.create(id),
       destroy: (id) => real.destroy(id),
     };
-    const e = await moveStorage(config, {
-      to: "libsql",
-      libsql: libsql(),
-      systemName: name,
-      provisioner: prov,
-      fetchImpl: noServer,
-    }).catch((x) => x);
-    expect(e.code).toBe("target_not_empty");
-    expect(e.details.cleaned).toEqual([name]);
+    try {
+      const e = await moveStorage(config, {
+        to: "libsql",
+        libsql: libsql(),
+        systemName: name,
+        provisioner: prov,
+        fetchImpl: noServer,
+      }).catch((x) => x);
+      expect(e.code).toBe("target_not_empty");
+      expect(e.details.cleaned).toEqual([name]);
+    } finally {
+      await real.destroyNamed(name).catch(() => {});
+    }
   });
 });

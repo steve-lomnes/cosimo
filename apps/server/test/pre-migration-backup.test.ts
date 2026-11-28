@@ -24,9 +24,10 @@ import { createTestEnv, DB_MODE, type TestEnv } from "./harness.ts";
 
 /**
  * `cosimo serve` backs up before it migrates, so the backup runs against the schema of the release
- * being upgraded from. For every older schema level, build an instance at that level and run the
- * startup sequence: pending check, pre-migration backup, then the migrations. Each new migration is
- * covered automatically.
+ * being upgraded from. Build an instance with orgs at every older schema level and run the startup
+ * sequence: pending check, pre-migration backup, then the migrations. Each new migration is covered
+ * automatically. Org levels share one instance (one org each, plus an archived one at the oldest
+ * level); each older system level needs its own system database, so those get one instance each.
  */
 
 let env: TestEnv | undefined;
@@ -123,7 +124,7 @@ async function addOrg(e: TestEnv, name: string, orgLevel: number, opts: { archiv
 }
 
 /** The `serve` startup sequence, checked step by step. */
-async function startUp(e: TestEnv, orgIds: string[]) {
+async function startUp(e: TestEnv, orgIds: string[], tags = new Map<string, string>()) {
   expect(await hasPendingMigrations(e.ctx)).toBe(true);
   const b = await createBackup(e.ctx, { reason: "pre-migration" });
   await migrateSystem(e.ctx.system.client);
@@ -145,9 +146,15 @@ async function startUp(e: TestEnv, orgIds: string[]) {
     [...orgIds].sort(),
   );
   for (const id of orgIds) {
-    const h = await e.ctx.orgs.mustOpen(id);
-    expect(await pendingMigrations(h.client, orgMigrations)).toEqual([]);
-    expect((await verifyOrg(h.db, id)).ok).toBe(true);
+    try {
+      const h = await e.ctx.orgs.mustOpen(id);
+      expect(await pendingMigrations(h.client, orgMigrations)).toEqual([]);
+      expect((await verifyOrg(h.db, id)).ok).toBe(true);
+    } catch (err) {
+      const tag = tags.get(id);
+      if (!tag) throw err;
+      throw new Error(`org at schema ${tag}: ${err instanceof Error ? err.message : err}`, { cause: err });
+    }
   }
 }
 
@@ -169,11 +176,21 @@ describe(`pre-migration backup (${DB_MODE})`, () => {
     });
   }
 
-  for (const n of levels(orgMigrations.length)) {
-    test(`upgrading from org schema ${orgMigrations[n - 1]!.tag}`, async () => {
-      const e = await instance(systemMigrations.length);
-      const ids = [await addOrg(e, "Old Co", n), await addOrg(e, "Closed Co", n, { archived: true })];
-      await startUp(e, ids);
-    });
-  }
+  test("upgrading from every older org schema", async () => {
+    const e = await instance(systemMigrations.length);
+    const ids: string[] = [];
+    const tags = new Map<string, string>();
+    for (const n of levels(orgMigrations.length)) {
+      const tag = orgMigrations[n - 1]!.tag;
+      const id = await addOrg(e, tag, n);
+      ids.push(id);
+      tags.set(id, tag);
+    }
+    // One archived org, at the oldest level.
+    const oldest = orgMigrations[0]!.tag;
+    const closed = await addOrg(e, `Closed ${oldest}`, 1, { archived: true });
+    ids.push(closed);
+    tags.set(closed, oldest);
+    await startUp(e, ids, tags);
+  });
 });

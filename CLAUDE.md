@@ -92,3 +92,6 @@ If a step fails (auth, a push rejected, a merge conflict), stop, and tell the us
 > **Done:** lint, typecheck, `bun run test`, and `gen:api` rerun. No commits.
 
 In review, the main session found and fixed a doubled-parentheses amount the builder had introduced, plus a misleading MCP description. That's why step 3 exists.
+
+## Unattended issue agent
+A cloud scheduled task runs `/work-issues` (`.claude/skills/work-issues/SKILL.md`) in a fresh session a few times a day. It picks up only issues a person has labeled `agent:ready`, runs the workflow above with that label standing in for plan approval, and merges when every check passes. When it needs a decision it comments on the issue, swaps `agent:ready` for `agent:needs-input`, and moves on; answer there and re-add `agent:ready`. Migrations, ledger math, auth, and work that needs real external services always go back to a person.

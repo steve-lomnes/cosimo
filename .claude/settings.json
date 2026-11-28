@@ -1,4 +1,18 @@
 {
+  "permissions": {
+    "allow": [
+      "Edit",
+      "Write",
+      "Bash(bun:*)",
+      "Bash(bunx:*)",
+      "Bash(git:*)",
+      "Bash(gh api:*)",
+      "Bash(pgrep:*)",
+      "Bash(pkill sqld:*)",
+      "mcp__github"
+    ],
+    "deny": ["Bash(git push --force:*)", "Bash(git push -f:*)", "Bash(git push --force-with-lease:*)"]
+  },
   "hooks": {
     "SessionStart": [
       {

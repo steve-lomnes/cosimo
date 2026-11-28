@@ -65,6 +65,16 @@ export class FakeBlobStore implements BlobStore {
   }
 }
 
+/** Records every namespace it creates (org databases and the system one), so `close()` can drop them. */
+class TrackingProvisioner extends LibsqlNamespaceProvisioner {
+  readonly created: string[] = [];
+  override async createNamed(ns: string) {
+    const db = await super.createNamed(ns);
+    this.created.push(ns);
+    return db;
+  }
+}
+
 export interface TestEnv {
   ctx: AppContext;
   app: ReturnType<typeof createApp>;
@@ -85,11 +95,11 @@ export async function createTestEnv(
   cfg.jobs.enabled = false;
   // No public timestamps unless a test turns them on with a fake `ctx.services.anchorFetch`.
   cfg.anchoring.enabled = false;
-  let provisioner: LibsqlNamespaceProvisioner | undefined;
+  let provisioner: TrackingProvisioner | undefined;
   if (DB_MODE === "sqld") {
     const base = process.env.COSIMO_TEST_SQLD_URL!;
     const admin = process.env.COSIMO_TEST_SQLD_ADMIN!;
-    provisioner = new LibsqlNamespaceProvisioner({ adminUrl: admin, baseUrl: base });
+    provisioner = new TrackingProvisioner({ adminUrl: admin, baseUrl: base });
     const sys = await provisioner.create(
       `sys${Date.now()}${counter++}${Math.random().toString(36).slice(2, 6)}`,
     );
@@ -114,6 +124,10 @@ export async function createTestEnv(
     config,
     async close() {
       await ctx.close();
+      // Namespaces count against sqld's loaded limit, so drop them. A namespace a test already
+      // dropped answers with an error, and a failed delete must never fail a test.
+      if (provisioner)
+        await Promise.allSettled(provisioner.created.map((ns) => provisioner.destroyNamed(ns)));
       rmSync(dir, { recursive: true, force: true });
     },
   };

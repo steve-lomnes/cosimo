@@ -1,6 +1,6 @@
 ---
 name: work-issues
-description: Unattended issue agent. Picks up open issues labeled agent:ready, plans each one, has the implementer subagent build it, reviews, and ships it through an issue PR that merges when every check passes. Run by the scheduled cloud task; run it by hand with /work-issues.
+description: Unattended repo agent. Sweeps for quality problems (red main, failing or stuck PRs including Dependabot's, flaky tests, expiring scanner ignores), then picks up open issues labeled agent:ready. Plans each fix, has the implementer subagent build it, reviews, and ships it through an issue PR that merges when every check passes. Run by the scheduled cloud task; run it by hand with /work-issues.
 ---
 
 # Work the agent:ready issues
@@ -9,9 +9,35 @@ You are the orchestrator of an unattended run. Nobody is watching, so never stop
 
 This skill runs the CLAUDE.md workflow ("Plan, then hand off" and steps 1–10 under "After the user approves") with three differences:
 
-- **The `agent:ready` label is the plan approval.** Steps 1–10 are authorized for any issue that carries it, including merging. This also authorizes creating, pushing and deleting the `<N>-<slug>` branches those steps use, whatever branch this session was told to develop on.
+- **The `agent:ready` label is the plan approval.** Steps 1–10 are authorized for any issue that carries it, including merging. They are also authorized for a problem the health sweep finds that passes the triage gate (section 3). This also authorizes creating, pushing and deleting the `<N>-<slug>` branches those steps use, whatever branch this session was told to develop on.
 - **GitHub calls use REST, not GraphQL.** GraphQL is blocked in cloud sessions, so `gh issue …`, `gh pr …` and `gh label …` fail. Use `gh api` with the routes below, or the GitHub MCP tools.
-- **The issue already exists.** Skip step 1; the issue being worked is `#N`.
+- **For an `agent:ready` issue, the issue already exists.** Skip step 1; the issue being worked is `#N`.
+
+Each run does the health sweep (section 0) first, then works the issues. Sweep fixes and `agent:ready` issues share one budget of **2 work items per run**. A green Dependabot merge doesn't count against it. Sweep fixes come first, a red `main` before anything else.
+
+## 0. Health sweep
+```sh
+R=repos/steve-lomnes/cosimo
+gh api "$R/actions/runs?branch=main&per_page=10" --jq '.workflow_runs[] | "\(.id)\t\(.name)\t\(.event)\t\(.status)\t\(.conclusion)\t\(.created_at)"'
+gh api "$R/pulls?state=open&per_page=100" --jq '.[] | "\(.number)\t\(.user.login)\t\(.head.ref)\t\(.head.sha)\t\(.updated_at)\t\(.title)"'
+```
+Check each of these:
+
+- **Red `main`.** If the latest CI, CodeQL or Release run on `main` failed, read the failing job's log and find the root cause. "Flake" isn't a root cause. This is the first work item.
+- **Dependabot PRs** (author `dependabot[bot]`). Read the check runs on the PR's head SHA (see section 7).
+  - **All green:** merge it with `merge_method=rebase`, whatever the version jump, majors included. Then confirm that `main`'s next CI run passes. A green merge doesn't use the work-item budget.
+  - **Failing:** read the log and find the cause (a type or API change in the new version, a lockfile drift, a changed action input). If the fix is small and confident, check out the PR's branch in a worktree (`git worktree add ../cosimo-worktrees/deps-<PR> <branch>`) and run `bun install`. Commit the fix on top of Dependabot's commits (never rebase, amend or force-push its branch), run the checks, push, and merge when green. If the bump is blocked upstream or the fix isn't small, comment on the PR with the cause and close it. File an issue only if there is a concrete next step, following CLAUDE.md's Issues rules. For a scanner advisory that doesn't affect Cosimo, follow CLAUDE.md's Scanner findings section.
+  - **Merge conflict or outdated branch:** comment `@dependabot rebase` on the PR. That's the one case where you write `@dependabot`.
+- **Stuck PRs** (any open PR besides Dependabot's):
+  - **Merge conflict:** merge `main` into the branch, never rebase. Fix the conflict only if it's mechanical; otherwise list it in the summary.
+  - **Checks pending for more than an hour:** re-run the stuck run once (`gh api -X POST "$R/actions/runs/<id>/rerun"`).
+  - **A PR this agent opened** (its body says the unattended issue agent built it): finish it. Fix red CI, then merge when green.
+  - **Any other PR with no activity for 3 days:** list it in the summary. Don't push to it.
+- **Flaky tests.** Over the last 30 CI runs (`gh api "$R/actions/workflows/ci.yml/runs?per_page=30"`), look for a test that failed in a run whose rerun or next commit passed. If the same test shows up at least twice, rerun it locally (in a loop, about 20 times) to measure how often it fails, and treat it as a finding with that evidence.
+- **Scanner ignores.** In `osv-scanner.toml`, an `ignoreUntil` within the next 7 days is a finding. Recheck the advisory: fix, extend with a fresh reason, or remove the ignore.
+- **Code scanning alerts.** `gh api "$R/code-scanning/alerts?state=open"`. This session's GitHub access may get a 403 here; if so, say in the summary that alerts weren't checked, and move on.
+
+Each finding you will fix (red `main`, a flaky test, an expiring ignore, an alert) ships through an issue. Search for an existing one first (`gh api -X GET search/issues -f q='repo:steve-lomnes/cosimo is:issue <keywords>'`). If none exists, create one with the evidence CLAUDE.md asks for (the run link, the log excerpt, the commit, how often it happens) using `gh api -X POST "$R/issues" -f title=… -F body=@…`. Label it `agent:in-progress` and work it from section 3. Dependabot fixes don't need an issue: the PR is the record. If a finding fails the triage gate, file the issue with the evidence and the question, label it `agent:needs-input`, and move on.
 
 ## Labels
 - `agent:ready`: set by a person. The only issues you may pick up.
@@ -25,7 +51,7 @@ gh api "$R/issues?state=open&labels=agent:ready&sort=created&direction=asc&per_p
   --jq '.[] | select(.pull_request|not) | {number, title, labels: [.labels[].name]}'
 gh api "$R/pulls?state=open&per_page=100" --jq '.[].head.ref'
 ```
-Skip an issue if it has `agent:in-progress` or `agent:needs-input`, or an open PR's branch starts with `<N>-`. Take at most **2** issues per run, oldest first. If an issue has carried `agent:in-progress` with no open PR for over a day, don't touch it; list it in the run summary as a stale claim.
+Skip an issue if it has `agent:in-progress` or `agent:needs-input`, or an open PR's branch starts with `<N>-`. Take issues oldest first until the run's budget of 2 work items is spent. If an issue has carried `agent:in-progress` with no open PR for over a day, don't touch it; list it in the run summary as a stale claim.
 
 If nothing qualifies, end the run with a one-line summary. Don't create anything.
 
@@ -90,4 +116,4 @@ gh api -X DELETE "$R/issues/N/labels/agent:in-progress" >/dev/null
 The comment says what you checked, the specific question or questions with the options you see and the one you'd pick, and what a person should do next: answer, then re-add `agent:ready`. Remove any worktree and branch you created for it. End every comment with the footer from the GitHub section of your instructions.
 
 ## Run summary
-End with a short report: each issue taken and its result (merged with the PR link and release tag, PR left open and why, or needs input with the question), stale claims, and skipped issues with the reason. If the PushNotification tool is available, send a one-line version of it.
+End with a short report. Start with the sweep: the state of `main`, Dependabot PRs merged, fixed or closed, stuck PRs and what you did about them, findings filed, and checks you couldn't run. Then list each issue taken and its result (merged with the PR link and release tag, PR left open and why, or needs input with the question), stale claims, and skipped issues with the reason. If the PushNotification tool is available, send a one-line version of it.

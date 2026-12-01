@@ -169,9 +169,17 @@ describe(`dashboard (${DB_MODE})`, () => {
   const monthStart = `${t.slice(0, 7)}-01`;
   const fyStart = fiscalYearStart(t, 1);
   const earlier = monthStart > fyStart;
+  // The invoice is overdue by one day. On the 1st of a month it can't be issued this month (its due
+  // date would precede its issue date), so it's issued yesterday, in the previous month.
+  const invoiceDate = t === monthStart ? addDays(t, -1) : monthStart;
+  const invoiceIncome = {
+    month: invoiceDate >= monthStart ? 30_000 : 0,
+    ytd: invoiceDate >= fyStart ? 30_000 : 0,
+  };
+  const booksStart = invoiceDate < fyStart ? invoiceDate : fyStart;
 
   beforeAll(async () => {
-    orgId = await createOrg(env, owner, "Dash Co", { basis: "accrual", books_start_date: fyStart });
+    orgId = await createOrg(env, owner, "Dash Co", { basis: "accrual", books_start_date: booksStart });
     const a = await accounts(orgId);
     await owner.json("POST", `${base()}/bank-accounts`, {
       name: "Checking",
@@ -211,7 +219,7 @@ describe(`dashboard (${DB_MODE})`, () => {
       .body.id;
     const inv = await owner.json("POST", `${base()}/invoices`, {
       customer_id: customer,
-      issue_date: monthStart,
+      issue_date: invoiceDate,
       due_date: addDays(t, -1),
       lines: [{ description: "Work", quantity_milli: 1000, unit_price: 30_000, account_id: a["4000"] }],
     });
@@ -243,8 +251,15 @@ describe(`dashboard (${DB_MODE})`, () => {
     expect(d.cash.accounts.map((x: any) => [x.name, x.balance])).toEqual([["Checking", cash]]);
     expect(d.credit_cards.total).toBe(5_000);
     expect(d.credit_cards.accounts[0].name).toBe("Card");
-    expect(d.month).toEqual({ from: monthStart, to: t, income: 130_000, expense: 32_000, net: 98_000 });
-    const ytdIncome = 130_000 + (earlier ? 50_000 : 0);
+    const monthIncome = 100_000 + invoiceIncome.month;
+    expect(d.month).toEqual({
+      from: monthStart,
+      to: t,
+      income: monthIncome,
+      expense: 32_000,
+      net: monthIncome - 32_000,
+    });
+    const ytdIncome = 100_000 + invoiceIncome.ytd + (earlier ? 50_000 : 0);
     expect(d.year_to_date).toEqual({
       from: fyStart,
       to: t,

@@ -1,9 +1,22 @@
 /** File exports for non-financial reports (SPEC §9): audit log and reconciliation reports; SMTP test. */
 import { org, system } from "@cosimo/db";
+import { centsToDecimal, ENTRY_STATUSES, today } from "@cosimo/shared";
 import { createRoute } from "@hono/zod-openapi";
 import { and, asc, gte, inArray, lte } from "drizzle-orm";
 import { renderReportPdf } from "../../pdf/index.ts";
+import { listAccounts } from "../../services/accounts.ts";
+import { listBankAccounts, listBankTxns, type TxnBucket } from "../../services/banking.ts";
+import { listContacts } from "../../services/contacts.ts";
+import {
+  type BillView,
+  type InvoiceView,
+  listBills,
+  listInvoices,
+  openDocuments,
+} from "../../services/documents.ts";
+import { type EntryView, listEntries } from "../../services/ledger.ts";
 import type { Mailer } from "../../services/mailer.ts";
+import { payLinker } from "../../services/online-payments.ts";
 import { reconciliationFiles } from "../../services/reconcile.ts";
 import { csvCell } from "../../services/reports.ts";
 import { ApiError } from "../errors.ts";
@@ -31,6 +44,36 @@ const fileResponse = {
   },
   ...errorResponses,
 };
+
+const csvResponse = {
+  200: { content: { "text/csv": { schema: z.string() } }, description: "CSV file" },
+  ...errorResponses,
+};
+
+/** Most rows a list export returns, like the audit export. */
+const EXPORT_CAP = 50_000;
+
+const csvHeaders = (list: string) => ({
+  "content-type": "text/csv; charset=utf-8",
+  "content-disposition": `attachment; filename="${list}-${today()}.csv"`,
+});
+
+const yes = (b: boolean) => (b ? "yes" : "");
+const money = (cents: number) => centsToDecimal(cents);
+
+/** Follow a cursor-paged list to the end (or the cap). */
+async function allPages<T>(
+  page: (cursor: string | null) => Promise<{ data: T[]; next_cursor: string | null }>,
+): Promise<T[]> {
+  const out: T[] = [];
+  let cursor: string | null = null;
+  do {
+    const r = await page(cursor);
+    out.push(...r.data);
+    cursor = r.next_cursor;
+  } while (cursor && out.length < EXPORT_CAP);
+  return out.slice(0, EXPORT_CAP);
+}
 
 function csv(rows: (string | number | null)[][]) {
   return `${rows.map((r) => r.map((v) => csvCell(v == null ? "" : String(v))).join(",")).join("\r\n")}\r\n`;
@@ -133,6 +176,311 @@ export function exportRoutes() {
           "content-type": "text/csv; charset=utf-8",
           "content-disposition": `attachment; filename="${name}.csv"`,
         },
+      );
+    },
+  );
+
+  // ------------------------------------------------------------------ list exports
+  // Under /exports/ so the id routes of each list (`/entries/{entryId}`, ...) can't capture the name.
+  const listTags = ["Exports"];
+
+  r.openapi(
+    createRoute({
+      method: "get",
+      path: "/orgs/{orgId}/exports/entries",
+      tags: listTags,
+      summary: "Journal entries as CSV, with the filters of the entry list",
+      security: bearerSecurity,
+      request: {
+        params: OrgParams,
+        query: z.object({
+          status: z.string().optional().openapi({ description: "Comma-separated statuses" }),
+          from: IsoDate.optional(),
+          to: IsoDate.optional(),
+          account_id: Id.optional(),
+          source_type: z.string().optional(),
+          q: z.string().max(200).optional(),
+        }),
+      },
+      responses: csvResponse,
+    }),
+    async (c) => {
+      const db = c.get("org").handle.db;
+      const q = c.req.valid("query");
+      const status = q.status
+        ?.split(",")
+        .map((s) => s.trim())
+        .filter((s): s is (typeof ENTRY_STATUSES)[number] =>
+          (ENTRY_STATUSES as readonly string[]).includes(s),
+        );
+      const entries: EntryView[] = await allPages((cursor) =>
+        listEntries(db, {
+          status,
+          from: q.from,
+          to: q.to,
+          accountId: q.account_id,
+          sourceType: q.source_type,
+          q: q.q,
+          limit: 500,
+          cursor,
+        }),
+      );
+      const names = new Map((await listAccounts(db)).map((a) => [a.id, a.name]));
+      const rows = entries.map((e) => {
+        const accounts = [...new Set(e.lines.map((l) => names.get(l.account_id) ?? l.account_id))];
+        const amount = q.account_id
+          ? e.lines.filter((l) => l.account_id === q.account_id).reduce((s, l) => s + l.amount, 0)
+          : e.total;
+        return [
+          e.date,
+          e.chain_seq,
+          e.memo,
+          accounts.join("; "),
+          e.source_type,
+          e.status,
+          money(amount),
+          yes(Boolean(e.reversed_by_entry_id)),
+          e.id,
+        ];
+      });
+      return c.body(
+        csv([
+          ["date", "number", "memo", "accounts", "source", "status", "amount", "reversed", "id"],
+          ...rows,
+        ]),
+        200,
+        csvHeaders("entries"),
+      );
+    },
+  );
+
+  r.openapi(
+    createRoute({
+      method: "get",
+      path: "/orgs/{orgId}/exports/bank-transactions",
+      tags: listTags,
+      summary: "Bank transactions as CSV, with the filters of the bank transaction list",
+      security: bearerSecurity,
+      request: {
+        params: OrgParams,
+        query: z.object({
+          bank_account_id: Id.optional(),
+          status: z
+            .string()
+            .optional()
+            .openapi({ description: "Comma-separated: new, categorized, matched, excluded" }),
+          bucket: z
+            .string()
+            .optional()
+            .openapi({ description: "Comma-separated: to_categorize, pending, categorized, excluded" }),
+          q: z.string().max(200).optional(),
+          has_receipt: z.enum(["true", "false"]).optional(),
+          from: IsoDate.optional(),
+          to: IsoDate.optional(),
+        }),
+      },
+      responses: csvResponse,
+    }),
+    async (c) => {
+      const db = c.get("org").handle.db;
+      const q = c.req.valid("query");
+      const status = q.status
+        ?.split(",")
+        .map((s) => s.trim())
+        .filter((s): s is "new" | "categorized" | "matched" | "excluded" =>
+          ["new", "categorized", "matched", "excluded"].includes(s),
+        );
+      const bucket = q.bucket
+        ?.split(",")
+        .map((s) => s.trim())
+        .filter((s): s is TxnBucket => ["to_categorize", "pending", "categorized", "excluded"].includes(s));
+      const txns = await allPages((cursor) =>
+        listBankTxns(db, {
+          bankAccountId: q.bank_account_id,
+          status,
+          bucket,
+          has_receipt: q.has_receipt === undefined ? undefined : q.has_receipt === "true",
+          q: q.q,
+          from: q.from,
+          to: q.to,
+          limit: 500,
+          cursor,
+        }),
+      );
+      const banks = new Map((await listBankAccounts(db)).map((b) => [b.id, b.name]));
+      const rows = txns.map((t) => [
+        t.date,
+        banks.get(t.bank_account_id) ?? t.bank_account_id,
+        t.payee,
+        t.description,
+        money(t.amount),
+        t.status,
+        yes(t.is_pending),
+        t.entry_id,
+        t.id,
+      ]);
+      return c.body(
+        csv([
+          ["date", "bank_account", "payee", "description", "amount", "status", "pending", "entry_id", "id"],
+          ...rows,
+        ]),
+        200,
+        csvHeaders("bank-transactions"),
+      );
+    },
+  );
+
+  r.openapi(
+    createRoute({
+      method: "get",
+      path: "/orgs/{orgId}/exports/contacts",
+      tags: listTags,
+      summary: "Customers and vendors as CSV, with the filters of the contact list",
+      security: bearerSecurity,
+      request: {
+        params: OrgParams,
+        query: z.object({
+          kind: z.enum(["customer", "vendor"]).optional(),
+          q: z.string().max(200).optional(),
+          include_archived: z.enum(["true", "false"]).optional(),
+        }),
+      },
+      responses: csvResponse,
+    }),
+    async (c) => {
+      const q = c.req.valid("query");
+      const contacts = (
+        await listContacts(c.get("org").handle.db, {
+          kind: q.kind,
+          q: q.q,
+          includeArchived: q.include_archived === "true",
+        })
+      ).slice(0, EXPORT_CAP);
+      const rows = contacts.map((k) => [
+        k.name,
+        k.kind,
+        k.email,
+        k.phone,
+        yes(k.is_1099_vendor),
+        k.tax_id_last4,
+        yes(Boolean(k.archived_at)),
+        k.id,
+      ]);
+      return c.body(
+        csv([
+          ["name", "kind", "email", "phone", "is_1099_vendor", "tax_id_last4", "archived", "id"],
+          ...rows,
+        ]),
+        200,
+        csvHeaders("contacts"),
+      );
+    },
+  );
+
+  r.openapi(
+    createRoute({
+      method: "get",
+      path: "/orgs/{orgId}/exports/invoices",
+      tags: listTags,
+      summary: "Invoices as CSV, with the filters of the invoice list",
+      security: bearerSecurity,
+      request: {
+        params: OrgParams,
+        query: z.object({
+          status: z.string().optional(),
+          customer_id: Id.optional(),
+          from: IsoDate.optional(),
+          to: IsoDate.optional(),
+          overdue: z.enum(["true", "false"]).optional(),
+          open: z.enum(["true", "false"]).optional().openapi({ description: "Only sent or partially paid" }),
+        }),
+      },
+      responses: csvResponse,
+    }),
+    async (c) => {
+      const q = c.req.valid("query");
+      const o = c.get("org");
+      const db = o.handle.db;
+      const link = await payLinker(c.get("ctx"), db, o.id);
+      const invoices =
+        q.open === "true"
+          ? ((await openDocuments(db, "invoice", q.customer_id, link)) as InvoiceView[])
+          : await listInvoices(
+              db,
+              {
+                status: q.status?.split(",").filter(Boolean),
+                customerId: q.customer_id,
+                from: q.from,
+                to: q.to,
+                overdue: q.overdue === "true",
+                limit: EXPORT_CAP,
+              },
+              link,
+            );
+      const rows = invoices.map((i) => [
+        i.number,
+        i.customer_name,
+        i.issue_date,
+        i.due_date,
+        i.status,
+        money(i.total),
+        money(i.balance_due),
+        i.id,
+      ]);
+      return c.body(
+        csv([["number", "customer", "date", "due_date", "status", "total", "balance", "id"], ...rows]),
+        200,
+        csvHeaders("invoices"),
+      );
+    },
+  );
+
+  r.openapi(
+    createRoute({
+      method: "get",
+      path: "/orgs/{orgId}/exports/bills",
+      tags: listTags,
+      summary: "Bills as CSV, with the filters of the bill list",
+      security: bearerSecurity,
+      request: {
+        params: OrgParams,
+        query: z.object({
+          status: z.string().optional(),
+          vendor_id: Id.optional(),
+          from: IsoDate.optional(),
+          to: IsoDate.optional(),
+          open: z.enum(["true", "false"]).optional(),
+        }),
+      },
+      responses: csvResponse,
+    }),
+    async (c) => {
+      const q = c.req.valid("query");
+      const db = c.get("org").handle.db;
+      const bills =
+        q.open === "true"
+          ? ((await openDocuments(db, "bill", q.vendor_id)) as BillView[])
+          : await listBills(db, {
+              status: q.status?.split(",").filter(Boolean),
+              vendorId: q.vendor_id,
+              from: q.from,
+              to: q.to,
+              limit: EXPORT_CAP,
+            });
+      const rows = bills.map((b) => [
+        b.vendor_name,
+        b.bill_number,
+        b.issue_date,
+        b.due_date,
+        b.status,
+        money(b.total),
+        money(b.balance_due),
+        b.id,
+      ]);
+      return c.body(
+        csv([["vendor", "bill_number", "date", "due_date", "status", "total", "balance", "id"], ...rows]),
+        200,
+        csvHeaders("bills"),
       );
     },
   );

@@ -3,7 +3,7 @@ import { dueFromRule, isIsoDate, parseTerms, termsAgree, termsFromDates } from "
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams, useRouterState } from "@tanstack/react-router";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { api, download, unwrap } from "../api/client";
+import { api, download, downloadCsv, unwrap } from "../api/client";
 import { AccountSelect } from "../components/AccountSelect";
 import { RecurringList } from "../components/recurring";
 import { SearchSelect } from "../components/SearchSelect";
@@ -72,16 +72,23 @@ export function InvoicesPage() {
       <PageHeader
         title="Invoices"
         actions={
-          canWrite &&
-          (onRecurring ? (
-            <Link to="/o/$orgId/sales/invoices/recurring/new" params={{ orgId }}>
-              <Button>New recurring invoice</Button>
-            </Link>
-          ) : (
-            <Link to="/o/$orgId/sales/invoices/new" params={{ orgId }}>
-              <Button>New invoice</Button>
-            </Link>
-          ))
+          <>
+            {!onRecurring && (
+              <Button variant="secondary" onClick={() => downloadCsv(orgId, "invoices", query)}>
+                CSV
+              </Button>
+            )}
+            {canWrite &&
+              (onRecurring ? (
+                <Link to="/o/$orgId/sales/invoices/recurring/new" params={{ orgId }}>
+                  <Button>New recurring invoice</Button>
+                </Link>
+              ) : (
+                <Link to="/o/$orgId/sales/invoices/new" params={{ orgId }}>
+                  <Button>New invoice</Button>
+                </Link>
+              ))}
+          </>
         }
       />
       <Tabs

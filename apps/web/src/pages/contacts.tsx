@@ -1,6 +1,6 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
-import { api, unwrap } from "../api/client";
+import { api, downloadCsv, unwrap } from "../api/client";
 import { AccountSelect } from "../components/AccountSelect";
 import { TermsSelect } from "../components/TermsSelect";
 import {
@@ -36,7 +36,17 @@ export function ContactsPage({ kind }: { kind: "customer" | "vendor" }) {
     <>
       <PageHeader
         title={title}
-        actions={canWrite && <Button onClick={() => setEditing("new")}>New {kind}</Button>}
+        actions={
+          <>
+            <Button
+              variant="secondary"
+              onClick={() => downloadCsv(orgId, "contacts", { kind, q: q.trim() || undefined })}
+            >
+              CSV
+            </Button>
+            {canWrite && <Button onClick={() => setEditing("new")}>New {kind}</Button>}
+          </>
+        }
       />
       <Input
         aria-label="Search"

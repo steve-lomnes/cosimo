@@ -1,7 +1,7 @@
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { api, unwrap } from "../api/client";
+import { api, downloadCsv, unwrap } from "../api/client";
 import { AccountSelect } from "../components/AccountSelect";
 import { Attachments } from "../components/Attachments";
 import {
@@ -140,6 +140,18 @@ export function CategorizePage() {
                 </option>
               ))}
             </Select>
+            <Button
+              variant="secondary"
+              onClick={() =>
+                downloadCsv(orgId, "bank-transactions", {
+                  bank_account_id: bankId || undefined,
+                  bucket: FILTER_BUCKET[filter],
+                  q: q || undefined,
+                })
+              }
+            >
+              CSV
+            </Button>
             <Link to="/o/$orgId/banking/import" params={{ orgId }}>
               <Button variant="secondary">Import</Button>
             </Link>

@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams, useRouterState } from "@tanstack/react-router";
 import { useState } from "react";
-import { api, rawFetch, unwrap } from "../api/client";
+import { api, downloadCsv, rawFetch, unwrap } from "../api/client";
 import { Attachments } from "../components/Attachments";
 import { RecurringList } from "../components/recurring";
 import {
@@ -56,16 +56,23 @@ export function BillsPage() {
       <PageHeader
         title="Bills"
         actions={
-          canWrite &&
-          (onRecurring ? (
-            <Link to="/o/$orgId/expenses/bills/recurring/new" params={{ orgId }}>
-              <Button>New recurring bill</Button>
-            </Link>
-          ) : (
-            <Link to="/o/$orgId/expenses/bills/new" params={{ orgId }}>
-              <Button>Enter bill</Button>
-            </Link>
-          ))
+          <>
+            {!onRecurring && (
+              <Button variant="secondary" onClick={() => downloadCsv(orgId, "bills", query)}>
+                CSV
+              </Button>
+            )}
+            {canWrite &&
+              (onRecurring ? (
+                <Link to="/o/$orgId/expenses/bills/recurring/new" params={{ orgId }}>
+                  <Button>New recurring bill</Button>
+                </Link>
+              ) : (
+                <Link to="/o/$orgId/expenses/bills/new" params={{ orgId }}>
+                  <Button>Enter bill</Button>
+                </Link>
+              ))}
+          </>
         }
       />
       <Tabs

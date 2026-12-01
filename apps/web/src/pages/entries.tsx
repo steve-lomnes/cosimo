@@ -1,7 +1,7 @@
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams, useRouterState, useSearch } from "@tanstack/react-router";
 import { useEffect, useMemo, useState } from "react";
-import { api, unwrap } from "../api/client";
+import { api, downloadCsv, unwrap } from "../api/client";
 import { AccountSelect } from "../components/AccountSelect";
 import { Attachments } from "../components/Attachments";
 import { RecurringList } from "../components/recurring";
@@ -97,16 +97,34 @@ export function EntriesPage() {
               : "Every change to the books, newest first."
         }
         actions={
-          canWrite &&
-          (onRecurring ? (
-            <Link to="/o/$orgId/accounting/entries/recurring/new" params={{ orgId }}>
-              <Button>New recurring entry</Button>
-            </Link>
-          ) : (
-            <Link to="/o/$orgId/accounting/entries/new" params={{ orgId }}>
-              <Button>New entry</Button>
-            </Link>
-          ))
+          <>
+            {!onRecurring && (
+              <Button
+                variant="secondary"
+                onClick={() =>
+                  downloadCsv(orgId, "entries", {
+                    account_id: search.account,
+                    status: search.status,
+                    q: search.q,
+                    from: search.from,
+                    to: search.to,
+                  })
+                }
+              >
+                CSV
+              </Button>
+            )}
+            {canWrite &&
+              (onRecurring ? (
+                <Link to="/o/$orgId/accounting/entries/recurring/new" params={{ orgId }}>
+                  <Button>New recurring entry</Button>
+                </Link>
+              ) : (
+                <Link to="/o/$orgId/accounting/entries/new" params={{ orgId }}>
+                  <Button>New entry</Button>
+                </Link>
+              ))}
+          </>
         }
       />
       <Tabs

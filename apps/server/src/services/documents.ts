@@ -320,7 +320,7 @@ export async function listInvoices(
     .from(org.invoices)
     .where(conds.length ? and(...conds) : undefined)
     .orderBy(desc(org.invoices.issueDate), desc(org.invoices.id))
-    .limit(Math.min(f.limit ?? 200, 1000))
+    .limit(Math.min(f.limit ?? 200, 50_000))
     .all();
   return Promise.all(rows.map((r) => invoiceView(db, r, link)));
 }
@@ -758,7 +758,7 @@ export async function listBills(
     .from(org.bills)
     .where(conds.length ? and(...conds) : undefined)
     .orderBy(desc(org.bills.issueDate), desc(org.bills.id))
-    .limit(Math.min(f.limit ?? 200, 1000))
+    .limit(Math.min(f.limit ?? 200, 50_000))
     .all();
   return Promise.all(rows.map((r) => billView(db, r)));
 }

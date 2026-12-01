@@ -69,3 +69,12 @@ export async function download(path: string, filename: string) {
   a.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
+
+/** Download a list as CSV with the page's current filters; undefined and empty values are left out. */
+export function downloadCsv(orgId: string, list: string, params: Record<string, string | undefined>) {
+  const p = new URLSearchParams(
+    Object.entries(params).filter((kv): kv is [string, string] => Boolean(kv[1])),
+  );
+  const qs = p.size ? `?${p}` : "";
+  return download(`/api/v1/orgs/${orgId}/exports/${list}${qs}`, `${list}.csv`);
+}

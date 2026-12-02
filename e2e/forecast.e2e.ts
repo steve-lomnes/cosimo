@@ -261,9 +261,12 @@ test("the transaction list: search anywhere, change a planned item in its row, c
 
   // The chart reads out the balance and the day's items from the keyboard.
   const chart = page.getByRole("img", { name: /Projected cash balance/ });
+  // Other tests can leave later flows in this org, so step day by day to the workshop fee.
   await chart.focus();
-  await page.keyboard.press("End");
-  await expect(page.getByRole("status").filter({ hasText: "Workshop fee" })).toBeVisible();
+  await page.keyboard.press("Home");
+  const readout = page.getByRole("status").filter({ hasText: "Workshop fee" });
+  for (let i = 0; i < 60 && !(await readout.isVisible()); i++) await page.keyboard.press("ArrowRight");
+  await expect(readout).toBeVisible();
 
   for (const n of ["Studio rent", "Workshop fee"]) {
     page.once("dialog", (d) => d.accept());

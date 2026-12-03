@@ -193,4 +193,11 @@ timestamped since last week, whatever their entries' dates say.
 ## Test vectors
 
 `packages/core/src/chain.vectors.test.ts` contains fixed inputs and expected hashes, including the
-anchor preimage and digest. CI runs it on Linux, macOS, and Windows.
+anchor preimage and digest. CI runs it on Linux (x64 and arm64) and Windows x64 in the `CI`
+workflow, and on Apple Silicon macOS (arm64, with the system ICU) in the separate `CI (macOS)`
+workflow, on every push and pull request and weekly. macOS arm64 runners are often unavailable, so
+merges and releases don't wait on `CI (macOS)`, except for a change that touches the chain format:
+`packages/core/src/{canonical,chain,hash,anchor}.ts` or their tests, this file, the Bun version (the
+`oven/bun` image in the `Dockerfile`, which `.github/actions/setup-bun` reads), `bun.lock`, or
+`.github/actions/setup-bun`. Such a change merges only once `canonical hash (macos-latest)` passes.
+There is no Intel macOS leg; Intel and Apple Silicon Macs share the system ICU, and arm64 is covered.

@@ -23,7 +23,7 @@ gh api "$R/pulls?state=open&per_page=100" --jq '.[] | "\(.number)\t\(.user.login
 ```
 Check each of these:
 
-- **Red `main`.** If the latest CI, CodeQL or Release run on `main` failed, read the failing job's log and find the root cause. "Flake" isn't a root cause. This is the first work item.
+- **Red `main`.** If the latest CI, CodeQL or Release run on `main` failed, read the failing job's log and find the root cause. "Flake" isn't a root cause. This is the first work item. A failed `CI (macOS)` run on `main` counts too, unless the log shows only that no runner was available. Its weekly scheduled run is the guard for the Apple Silicon hash check.
 - **Dependabot PRs** (author `dependabot[bot]`). Read the check runs on the PR's head SHA (see section 7).
   - **All green:** merge it with `merge_method=rebase`, whatever the version jump, majors included. Then confirm that `main`'s next CI run passes. A green merge doesn't use the work-item budget.
   - **Failing:** read the log and find the cause (a type or API change in the new version, a lockfile drift, a changed action input). If the fix is small and confident, check out the PR's branch in a worktree (`git worktree add ../cosimo-worktrees/deps-<PR> <branch>`) and run `bun install`. Commit the fix on top of Dependabot's commits (never rebase, amend or force-push its branch), run the checks, push, and merge when green. If the bump is blocked upstream or the fix isn't small, comment on the PR with the cause and close it. File an issue only if there is a concrete next step, following CLAUDE.md's Issues rules. For a scanner advisory that doesn't affect Cosimo, follow CLAUDE.md's Scanner findings section.
@@ -103,7 +103,7 @@ SHA=$(git rev-parse HEAD)
 gh api "$R/commits/$SHA/check-runs?per_page=100" \
   --jq '.check_runs[] | "\(.name)\t\(.status)\t\(.conclusion)"'
 ```
-Merge only when every run is `completed` with a conclusion of `success`, `skipped` or `neutral`. On any failure, read its log (`gh api "$R/actions/jobs/<job_id>/logs"`), and fix and push once if the cause is yours. If the same check fails on `main`, it isn't yours: leave the PR open and say so on it. Otherwise leave the PR open, comment on the issue with the failure, and add `agent:needs-input`.
+Merge only when every run is `completed` with a conclusion of `success`, `skipped` or `neutral`. The exception is the `CI (macOS)` workflow's runs, whose names contain `macos-latest`. Don't wait for them, and don't let them block, unless the PR touches the chain format (the paths listed under "Test vectors" in `docs/chain-format.md`). For such a PR, wait for them like any other check. A failed macOS run on a PR that doesn't touch the chain format is still worth a look: read its log, and if it's a real failure rather than a runner that never came, treat it as yours. On any failure, read its log (`gh api "$R/actions/jobs/<job_id>/logs"`), and fix and push once if the cause is yours. If the same check fails on `main`, it isn't yours: leave the PR open and say so on it. Otherwise leave the PR open, comment on the issue with the failure, and add `agent:needs-input`.
 ```sh
 gh api -X PUT "$R/pulls/PR/merge" -f merge_method=rebase --jq .merged
 ```

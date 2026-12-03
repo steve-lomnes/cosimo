@@ -6727,6 +6727,8 @@ export interface paths {
                     q?: string;
                     /** @description Only transactions with (true) or without (false) a matched or suggested receipt */
                     has_receipt?: "true" | "false";
+                    /** @description Only transactions the bank changed or removed after they were booked (true), or the rest (false) */
+                    bank_changed?: "true" | "false";
                     from?: string;
                     to?: string;
                     limit?: number;
@@ -7755,6 +7757,233 @@ export interface paths {
                     };
                     content: {
                         "application/json": components["schemas"]["BankActionResult"];
+                    };
+                };
+                /** @description Invalid request */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Not authenticated */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Forbidden */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Not found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Conflict */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Rule or invariant violation */
+                422: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Rate limited */
+                429: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{orgId}/bank-transactions/{txnId}/provider-change/fix": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Propose the fix for a transaction the bank changed or removed after it was booked
+         * @description For a changed transaction, replaces the entry with one on the bank's date and amount and moves the transaction to them. For a removed one, reverses the entry and excludes the transaction. Goes through the review policy: review_item_id is set when the fix waits in the review queue, and null when it was applied.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: {
+                    /** @description Makes a retry safe: the same key and body replay the first response. */
+                    "Idempotency-Key"?: string;
+                };
+                path: {
+                    orgId: string;
+                    txnId: string;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": {
+                        /** @description Why; shown in the review queue */
+                        rationale?: string | null;
+                        lock_override_note?: string | null;
+                    };
+                };
+            };
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            review_item_id: string | null;
+                            transaction: components["schemas"]["BankTransaction"];
+                        };
+                    };
+                };
+                /** @description Invalid request */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Not authenticated */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Forbidden */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Not found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Conflict */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Rule or invariant violation */
+                422: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Rate limited */
+                429: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{orgId}/bank-transactions/{txnId}/provider-change/dismiss": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Dismiss the notice that the bank changed or removed a booked transaction
+         * @description Keeps the entry as booked. Not available to AI assistants or propose-only tokens.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: {
+                    /** @description Makes a retry safe: the same key and body replay the first response. */
+                    "Idempotency-Key"?: string;
+                };
+                path: {
+                    orgId: string;
+                    txnId: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["BankTransaction"];
                     };
                 };
                 /** @description Invalid request */
@@ -9334,7 +9563,7 @@ export interface paths {
                              * @example 12345
                              */
                             amount_gte?: number;
-                            item_types?: ("journal_entry" | "bank_categorization" | "rule" | "invoice_draft" | "bill_draft" | "entry_replacement" | "payment_redate" | "recurring_template")[];
+                            item_types?: ("journal_entry" | "bank_categorization" | "rule" | "invoice_draft" | "bill_draft" | "entry_replacement" | "payment_redate" | "bank_change" | "recurring_template")[];
                             account_used_for_payee?: boolean;
                             rule_auto_post?: boolean;
                         };
@@ -9465,7 +9694,7 @@ export interface paths {
                              * @example 12345
                              */
                             amount_gte?: number;
-                            item_types?: ("journal_entry" | "bank_categorization" | "rule" | "invoice_draft" | "bill_draft" | "entry_replacement" | "payment_redate" | "recurring_template")[];
+                            item_types?: ("journal_entry" | "bank_categorization" | "rule" | "invoice_draft" | "bill_draft" | "entry_replacement" | "payment_redate" | "bank_change" | "recurring_template")[];
                             account_used_for_payee?: boolean;
                             rule_auto_post?: boolean;
                         };
@@ -17066,6 +17295,7 @@ export interface paths {
                     bucket?: string;
                     q?: string;
                     has_receipt?: "true" | "false";
+                    bank_changed?: "true" | "false";
                     from?: string;
                     to?: string;
                 };
@@ -26037,6 +26267,7 @@ export interface components {
             receipt_id: string | null;
             /** @description Inbox receipts suggested for this transaction, not yet confirmed */
             suggested_receipt_ids: string[];
+            provider_change: components["schemas"]["ProviderChange"];
         };
         Suggestion: {
             /** @enum {string} */
@@ -26053,6 +26284,27 @@ export interface components {
             /** @description The receipt this suggestion comes from; categorizing the transaction confirms the match. */
             receipt_id?: string | null;
         } | null;
+        /** @description The bank changed or removed this transaction after it was booked. The row keeps the booked date and amount until a fix is approved or the notice is dismissed. */
+        ProviderChange: {
+            /** @enum {string} */
+            kind: "modified" | "removed";
+            /** @description The bank's new date (modified only) */
+            date: string | null;
+            /**
+             * @description The bank's new amount (modified only)
+             * @example 12345
+             */
+            amount: number | null;
+            detected_at: string;
+            /**
+             * @description The fix that can be proposed: replace the entry on the bank's date and amount, or reverse it. Null when the entry can't be fixed here (see blocked_reason).
+             * @enum {string|null}
+             */
+            fix: "replace" | "reverse" | null;
+            blocked_reason: string | null;
+            /** @description A fix already waiting in the review queue */
+            fix_review_item_id: string | null;
+        } | null;
         BankTxnCounts: {
             all: number;
             to_categorize: number;
@@ -26066,6 +26318,8 @@ export interface components {
             };
             categorized: number;
             excluded: number;
+            /** @description Transactions the bank changed or removed after they were booked */
+            bank_changed: number;
         };
         BankActionResult: {
             transaction: components["schemas"]["BankTransaction"];
@@ -26195,7 +26449,7 @@ export interface components {
         ReviewItem: {
             id: string;
             /** @enum {string} */
-            item_type: "journal_entry" | "bank_categorization" | "rule" | "invoice_draft" | "bill_draft" | "entry_replacement" | "payment_redate" | "import_batch" | "recurring_template";
+            item_type: "journal_entry" | "bank_categorization" | "rule" | "invoice_draft" | "bill_draft" | "entry_replacement" | "payment_redate" | "bank_change" | "import_batch" | "recurring_template";
             item_id: string;
             proposed_by_actor: string;
             proposed_by_id: string | null;

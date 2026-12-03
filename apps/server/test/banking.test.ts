@@ -406,6 +406,7 @@ describe(`bank review (${DB_MODE})`, () => {
       pending: { count: 1, total: -1500 },
       categorized: 2,
       excluded: 1,
+      bank_changed: 0,
     });
 
     // `q` narrows the counts the same way it narrows the list.
@@ -419,6 +420,7 @@ describe(`bank review (${DB_MODE})`, () => {
       pending: { count: 1, total: -1500 },
       categorized: 1,
       excluded: 0,
+      bank_changed: 0,
     });
 
     // `bucket` filters the list the same way.

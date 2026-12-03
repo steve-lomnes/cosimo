@@ -5,6 +5,7 @@ import { org } from "@cosimo/db";
 import { ACTORS } from "@cosimo/shared";
 import { createRoute } from "@hono/zod-openapi";
 import { asc, desc, eq } from "drizzle-orm";
+import { dismissProviderChangeTx, proposeBankChangeFixTx } from "../../services/bank-change-review.ts";
 import {
   bankTxnView,
   categorizeTx,
@@ -20,6 +21,7 @@ import {
   transferTx,
   uncategorizeTx,
   updateBankAccountTx,
+  withProviderChanges,
 } from "../../services/banking.ts";
 import { commitImportTx, MAX_IMPORT_BYTES, previewImport } from "../../services/imports.ts";
 import { withReceipts } from "../../services/receipts.ts";
@@ -94,6 +96,10 @@ const BankTxnCountsSchema = z
     pending: z.object({ count: z.number().int(), total: Cents }),
     categorized: z.number().int(),
     excluded: z.number().int(),
+    bank_changed: z
+      .number()
+      .int()
+      .openapi({ description: "Transactions the bank changed or removed after they were booked" }),
   })
   .openapi("BankTxnCounts");
 
@@ -122,6 +128,27 @@ const SuggestionSchema = z
   })
   .openapi("Suggestion");
 
+const ProviderChangeSchema = z
+  .object({
+    kind: z.enum(["modified", "removed"]),
+    date: z.string().nullable().openapi({ description: "The bank's new date (modified only)" }),
+    amount: Cents.nullable().openapi({ description: "The bank's new amount (modified only)" }),
+    detected_at: z.string(),
+    fix: z.enum(["replace", "reverse"]).nullable().openapi({
+      description:
+        "The fix that can be proposed: replace the entry on the bank's date and amount, or reverse it. Null when the entry can't be fixed here (see blocked_reason).",
+    }),
+    blocked_reason: z.string().nullable(),
+    fix_review_item_id: z
+      .string()
+      .nullable()
+      .openapi({ description: "A fix already waiting in the review queue" }),
+  })
+  .openapi("ProviderChange", {
+    description:
+      "The bank changed or removed this transaction after it was booked. The row keeps the booked date and amount until a fix is approved or the notice is dismissed.",
+  });
+
 export const BankTxnSchema = z
   .object({
     id: z.string(),
@@ -143,6 +170,7 @@ export const BankTxnSchema = z
     suggested_receipt_ids: z
       .array(z.string())
       .openapi({ description: "Inbox receipts suggested for this transaction, not yet confirmed" }),
+    provider_change: ProviderChangeSchema.nullable(),
   })
   .openapi("BankTransaction");
 
@@ -208,6 +236,7 @@ const ReviewSchema = z
       "bill_draft",
       "entry_replacement",
       "payment_redate",
+      "bank_change",
       "import_batch",
       "recurring_template",
     ]),
@@ -255,6 +284,7 @@ const PolicyInputSchema = z.object({
             "bill_draft",
             "entry_replacement",
             "payment_redate",
+            "bank_change",
             "recurring_template",
           ]),
         )
@@ -346,7 +376,10 @@ export function bankingRoutes() {
   ) => {
     const t = await mustGetBankTxn(db, txnId);
     const v = res ? submitView(res) : null;
-    const [view] = await withReceipts(db, [bankTxnView(t, v?.entry.status ?? null)]);
+    const [view] = await withProviderChanges(
+      db,
+      await withReceipts(db, [bankTxnView(t, v?.entry.status ?? null)]),
+    );
     return {
       transaction: view!,
       entry: v?.entry ?? null,
@@ -448,6 +481,10 @@ export function bankingRoutes() {
           has_receipt: z.enum(["true", "false"]).optional().openapi({
             description: "Only transactions with (true) or without (false) a matched or suggested receipt",
           }),
+          bank_changed: z.enum(["true", "false"]).optional().openapi({
+            description:
+              "Only transactions the bank changed or removed after they were booked (true), or the rest (false)",
+          }),
           from: IsoDate.optional(),
           to: IsoDate.optional(),
           limit: z.coerce.number().int().min(1).max(500).optional(),
@@ -477,6 +514,7 @@ export function bankingRoutes() {
           status,
           bucket,
           has_receipt: q.has_receipt === undefined ? undefined : q.has_receipt === "true",
+          bank_changed: q.bank_changed === undefined ? undefined : q.bank_changed === "true",
           q: q.q,
           from: q.from,
           to: q.to,
@@ -523,7 +561,7 @@ export function bankingRoutes() {
     async (c) => {
       const db = c.get("org").handle.db;
       const t = await mustGetBankTxn(db, c.req.valid("param").txnId);
-      const [view] = await withReceipts(db, [bankTxnView(t)]);
+      const [view] = await withProviderChanges(db, await withReceipts(db, [bankTxnView(t)]));
       return c.json(view!, 200);
     },
   );
@@ -694,6 +732,57 @@ export function bankingRoutes() {
       const res = await o.handle.write(async (tx) => {
         await uncategorizeTx(tx, o.id, o.actor, id, c.req.valid("json"));
         return txnOut(tx, id, null);
+      });
+      return c.json(res, 200);
+    },
+  );
+
+  r.openapi(
+    createRoute({
+      method: "post",
+      path: "/orgs/{orgId}/bank-transactions/{txnId}/provider-change/fix",
+      tags,
+      summary: "Propose the fix for a transaction the bank changed or removed after it was booked",
+      description:
+        "For a changed transaction, replaces the entry with one on the bank's date and amount and moves the transaction to them. For a removed one, reverses the entry and excludes the transaction. Goes through the review policy: review_item_id is set when the fix waits in the review queue, and null when it was applied.",
+      security: bearerSecurity,
+      request: {
+        params: TxnParams,
+        body: jsonBody(z.object({ rationale: Rationale, lock_override_note: LockNote })),
+      },
+      responses: {
+        200: json(z.object({ review_item_id: z.string().nullable(), transaction: BankTxnSchema })),
+        ...errorResponses,
+      },
+    }),
+    async (c) => {
+      const o = requireWriter(c);
+      const id = c.req.valid("param").txnId;
+      const res = await o.handle.write(async (tx) => {
+        const { reviewItemId } = await proposeBankChangeFixTx(tx, o.id, o.actor, id, c.req.valid("json"));
+        return { review_item_id: reviewItemId, transaction: (await txnOut(tx, id, null)).transaction };
+      });
+      return c.json(res, 200);
+    },
+  );
+
+  r.openapi(
+    createRoute({
+      method: "post",
+      path: "/orgs/{orgId}/bank-transactions/{txnId}/provider-change/dismiss",
+      tags,
+      summary: "Dismiss the notice that the bank changed or removed a booked transaction",
+      description: "Keeps the entry as booked. Not available to AI assistants or propose-only tokens.",
+      security: bearerSecurity,
+      request: { params: TxnParams },
+      responses: { 200: json(BankTxnSchema), ...errorResponses },
+    }),
+    async (c) => {
+      const o = requireWriter(c);
+      const id = c.req.valid("param").txnId;
+      const res = await o.handle.write(async (tx) => {
+        await dismissProviderChangeTx(tx, o.id, o.actor, id);
+        return (await txnOut(tx, id, null)).transaction;
       });
       return c.json(res, 200);
     },

@@ -19,7 +19,9 @@ import {
   bankTxnView,
   createBankAccountTx,
   mustGetBankAccount,
+  type ProviderChange,
   pairImportedTransfersTx,
+  parseProviderChange,
 } from "./banking.ts";
 import {
   type Jwk,
@@ -665,13 +667,19 @@ async function runSync(
           await tx.delete(org.bankTransactions).where(eq(org.bankTransactions.id, r.id));
           summary.removed++;
         } else {
-          // Already booked: keep the row and its entry; record what the bank did.
+          // Already booked: keep the row and its entry; record what the bank did, and mark the row
+          // so Categorize shows it under "Bank changed" until a person fixes or dismisses it.
           await appendAudit(tx, orgId, systemActor(opts.userId), {
             action: "bank_txn.provider_removed",
             targetType: "bank_transaction",
             targetId: r.id,
             before: { date: r.date, amount: r.amount, status: r.status },
           });
+          const change: ProviderChange = { kind: "removed", detected_at: new Date().toISOString() };
+          await tx
+            .update(org.bankTransactions)
+            .set({ providerChange: JSON.stringify(change) })
+            .where(eq(org.bankTransactions.id, r.id));
         }
       }
     }
@@ -756,14 +764,38 @@ async function runSync(
         await tx.update(org.bankTransactions).set(next).where(eq(org.bankTransactions.id, row.id));
         summary.modified++;
         if (row.isPending && !t.pending) newIds.push(row.id);
-      } else if (row.amount !== next.amount || row.date !== next.date) {
-        await appendAudit(tx, orgId, systemActor(opts.userId), {
-          action: "bank_txn.provider_modified",
-          targetType: "bank_transaction",
-          targetId: row.id,
-          before: { date: row.date, amount: row.amount },
-          after: { date: next.date, amount: next.amount },
-        });
+      } else {
+        // Booked (or waiting in review): the row keeps the booked date and amount. A booked row is
+        // marked with the bank's values; a removal already recorded is never overwritten.
+        const prior = parseProviderChange(row);
+        const booked = Boolean(row.matchedEntryId || row.reviewItemId);
+        if (row.amount !== next.amount || row.date !== next.date) {
+          await appendAudit(tx, orgId, systemActor(opts.userId), {
+            action: "bank_txn.provider_modified",
+            targetType: "bank_transaction",
+            targetId: row.id,
+            before: { date: row.date, amount: row.amount },
+            after: { date: next.date, amount: next.amount },
+          });
+          if (booked && prior?.kind !== "removed") {
+            const change: ProviderChange = {
+              kind: "modified",
+              date: next.date,
+              amount: next.amount,
+              detected_at: new Date().toISOString(),
+            };
+            await tx
+              .update(org.bankTransactions)
+              .set({ providerChange: JSON.stringify(change) })
+              .where(eq(org.bankTransactions.id, row.id));
+          }
+        } else if (prior?.kind === "modified") {
+          // The bank changed it back to what was booked.
+          await tx
+            .update(org.bankTransactions)
+            .set({ providerChange: null })
+            .where(eq(org.bankTransactions.id, row.id));
+        }
       }
     }
 

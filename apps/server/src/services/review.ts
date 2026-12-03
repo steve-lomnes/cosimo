@@ -8,6 +8,7 @@ import { and, asc, count, desc, eq, inArray, lt, type SQL } from "drizzle-orm";
 import { conflict, forbidden, notFound, unprocessable } from "../http/errors.ts";
 import type { ActorInfo } from "./actor.ts";
 import { appendAudit } from "./audit.ts";
+import { settleProviderChangesTx } from "./banking.ts";
 import {
   type EntryInput,
   getEntry,
@@ -304,10 +305,18 @@ const entryHandler: ReviewHandler = {
     const e = await getEntry(tx, item.itemId);
     if (e && (e.status === "pending_review" || e.status === "draft"))
       await rejectEntryTx(tx, orgId, a, e.id, note);
+    const txnIds = (
+      await tx
+        .select({ id: org.bankTransactions.id })
+        .from(org.bankTransactions)
+        .where(eq(org.bankTransactions.matchedEntryId, item.itemId))
+        .all()
+    ).map((t) => t.id);
     await tx
       .update(org.bankTransactions)
       .set({ status: "new", matchedEntryId: null, reviewItemId: null })
       .where(eq(org.bankTransactions.matchedEntryId, item.itemId));
+    await settleProviderChangesTx(tx, orgId, a, txnIds);
     // A rejected payout transfer leaves the payout to match again.
     await tx
       .update(org.providerPayouts)

@@ -435,6 +435,30 @@ async function holdForReviewTx(
   return reviewId;
 }
 
+/** Whether any line of this entry was cleared in a completed reconciliation. */
+export async function inCompletedReconciliation(tx: Reader, entryId: string) {
+  const lineIds = (
+    await tx
+      .select({ id: org.journalLines.id })
+      .from(org.journalLines)
+      .where(eq(org.journalLines.entryId, entryId))
+      .all()
+  ).map((l) => l.id);
+  if (!lineIds.length) return false;
+  const hit = await tx
+    .select({ id: org.reconciliations.id })
+    .from(org.reconciliationItems)
+    .innerJoin(org.reconciliations, eq(org.reconciliations.id, org.reconciliationItems.reconciliationId))
+    .where(
+      and(
+        inArray(org.reconciliationItems.journalLineId, lineIds),
+        eq(org.reconciliations.status, "completed"),
+      ),
+    )
+    .get();
+  return Boolean(hit);
+}
+
 /** Throws unless the entry is posted, not reversed, and has no other live reversal. */
 export async function assertReversible(tx: Reader, originalId: string, reversalId: string | null) {
   const orig = await tx.select().from(org.journalEntries).where(eq(org.journalEntries.id, originalId)).get();

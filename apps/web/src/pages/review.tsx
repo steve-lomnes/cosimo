@@ -29,6 +29,7 @@ const TYPE_LABEL: Record<string, string> = {
   bill_draft: "Bill draft",
   entry_replacement: "Entry correction",
   payment_redate: "Payment date change",
+  bank_change: "Bank change fix",
   import_batch: "Import",
   recurring_template: "Recurring template",
 };
@@ -85,6 +86,51 @@ function ForecastSnapshotView({ s }: { s: ForecastSnapshot }) {
           {s.attention_count} item{s.attention_count === 1 ? "" : "s"} needed attention in the forecast.
         </p>
       )}
+    </div>
+  );
+}
+
+/** An entry and its proposed replacement, side by side. */
+function ReplacementSides({
+  original,
+  replacement,
+  accountName,
+  note,
+}: {
+  original: Entry;
+  replacement: {
+    date: string;
+    memo: string | null;
+    lines: { account_id: string; amount: number; description: string | null }[];
+  };
+  accountName: (id: string) => string;
+  note: string;
+}) {
+  return (
+    <div className="grid gap-3 text-sm sm:grid-cols-2">
+      {[
+        { title: "Original (reversed)", date: original.date, memo: original.memo, lines: original.lines },
+        { title: "Replacement", ...replacement },
+      ].map((side) => (
+        <div key={side.title}>
+          <p className="text-xs font-medium text-zinc-500">
+            {side.title} · {fmtDate(side.date)}
+            {side.memo ? ` · ${side.memo}` : ""}
+          </p>
+          <table className="w-full">
+            <tbody>
+              {side.lines.map((l, i) => (
+                <tr key={`${i}-${l.account_id}`}>
+                  <td className="py-0.5">{accountName(l.account_id)}</td>
+                  <td className="w-24 py-0.5 text-right num">{l.amount > 0 ? money(l.amount) : ""}</td>
+                  <td className="w-24 py-0.5 text-right num">{l.amount < 0 ? money(-l.amount) : ""}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ))}
+      <p className="text-xs text-zinc-500 sm:col-span-2">{note}</p>
     </div>
   );
 }
@@ -296,6 +342,7 @@ function ReviewCard({
       lines?: { description: string; amount: number }[];
     };
     original?: Entry;
+    change?: { kind: "modified"; date: string; amount: number } | { kind: "removed" };
     replacement?: {
       date: string;
       memo: string | null;
@@ -509,41 +556,38 @@ function ReviewCard({
             </div>
           )}
           {item.item_type === "entry_replacement" && payload.original && payload.replacement && (
-            <div className="grid gap-3 text-sm sm:grid-cols-2">
-              {[
-                {
-                  title: "Original (reversed)",
-                  date: payload.original.date,
-                  memo: payload.original.memo,
-                  lines: payload.original.lines,
-                },
-                { title: "Replacement", ...payload.replacement },
-              ].map((side) => (
-                <div key={side.title}>
-                  <p className="text-xs font-medium text-zinc-500">
-                    {side.title} · {fmtDate(side.date)}
-                    {side.memo ? ` · ${side.memo}` : ""}
-                  </p>
-                  <table className="w-full">
-                    <tbody>
-                      {side.lines.map((l, i) => (
-                        <tr key={`${i}-${l.account_id}`}>
-                          <td className="py-0.5">{byId.get(l.account_id)?.name ?? l.account_id}</td>
-                          <td className="w-24 py-0.5 text-right num">
-                            {l.amount > 0 ? money(l.amount) : ""}
-                          </td>
-                          <td className="w-24 py-0.5 text-right num">
-                            {l.amount < 0 ? money(-l.amount) : ""}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              ))}
-              <p className="text-xs text-zinc-500 sm:col-span-2">
-                Approving reverses the original and posts the replacement together. Rejecting changes nothing.
-              </p>
+            <ReplacementSides
+              original={payload.original}
+              replacement={payload.replacement}
+              accountName={(id) => byId.get(id)?.name ?? id}
+              note="Approving reverses the original and posts the replacement together. Rejecting changes nothing."
+            />
+          )}
+          {item.item_type === "bank_change" && payload.original && (
+            <div className="space-y-2 text-sm">
+              {payload.change?.kind === "modified" ? (
+                <p>
+                  Booked {fmtDate(payload.original.date)} · {money(payload.bank_transaction?.amount ?? 0)} →
+                  bank now shows <strong>{fmtDate(payload.change.date)}</strong> ·{" "}
+                  <strong>{money(payload.change.amount)}</strong>
+                </p>
+              ) : (
+                <p>
+                  <strong>Removed by the bank.</strong>
+                </p>
+              )}
+              {payload.replacement ? (
+                <ReplacementSides
+                  original={payload.original}
+                  replacement={payload.replacement}
+                  accountName={(id) => byId.get(id)?.name ?? id}
+                  note="Approving reverses the entry and posts the replacement, and updates the bank transaction. Rejecting changes nothing."
+                />
+              ) : (
+                <p className="text-xs text-zinc-500">
+                  Approving reverses the entry and excludes the bank transaction. Rejecting changes nothing.
+                </p>
+              )}
             </div>
           )}
           {item.item_type === "payment_redate" && payload.payment && (

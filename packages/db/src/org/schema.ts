@@ -617,6 +617,12 @@ export const bankTransactions = sqliteTable(
     ruleId: text("rule_id"),
     suggestionJson: text("suggestion_json"),
     reviewItemId: text("review_item_id"),
+    /**
+     * The bank changed or removed this transaction after it was booked (JSON, SPEC §7.1):
+     * `{kind:"modified", date, amount, detected_at}` or `{kind:"removed", detected_at}`. The row's
+     * own date and amount stay the booked values until a fix is applied or the notice is dismissed.
+     */
+    providerChange: text("provider_change"),
     createdAt: text("created_at").notNull().default(now),
   },
   (t) => [
@@ -980,6 +986,7 @@ export const reviewItems = sqliteTable(
         "bill_draft",
         "entry_replacement",
         "payment_redate",
+        "bank_change",
         "import_batch",
         "recurring_template",
       ],

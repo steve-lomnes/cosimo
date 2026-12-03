@@ -6,14 +6,17 @@
 import { checkLock, validateLines } from "@cosimo/core";
 import { firstMatchingRule, type RuleActions, type RuleConditions, type RuleDef } from "@cosimo/core/rules";
 import { newId, type OrgDb, type OrgTx, org } from "@cosimo/db";
-import { addDays } from "@cosimo/shared";
-import { and, asc, desc, eq, gte, inArray, isNull, lte, ne, type SQL, sql } from "drizzle-orm";
+import { addDays, type SourceType } from "@cosimo/shared";
+import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, lte, ne, type SQL, sql } from "drizzle-orm";
 import { conflict, forbidden, notFound, unprocessable } from "../http/errors.ts";
 import { type ActorInfo, SYSTEM_ACTOR } from "./actor.ts";
 import { appendAudit } from "./audit.ts";
 import { type SyncStatusView, syncStatusView } from "./bank-sync.ts";
 import {
   accountMap,
+  DOCUMENT_SOURCES,
+  getEntry,
+  inCompletedReconciliation,
   mustGetEntry,
   rejectEntryTx,
   reverseEntryTx,
@@ -271,6 +274,31 @@ export interface BankTxnView {
   receipt_id: string | null;
   /** Inbox receipts suggested for this transaction, not yet confirmed. */
   suggested_receipt_ids: string[];
+  /** The bank changed or removed this transaction after it was booked (SPEC §7.1). */
+  provider_change: ProviderChangeView | null;
+}
+
+/** What the bank did to a booked transaction, as stored in `bank_transactions.provider_change`. */
+export type ProviderChange =
+  | { kind: "modified"; date: string; amount: number; detected_at: string }
+  | { kind: "removed"; detected_at: string };
+
+export interface ProviderChangeView {
+  kind: ProviderChange["kind"];
+  /** The bank's new date and amount (`modified` only). */
+  date: string | null;
+  amount: number | null;
+  detected_at: string;
+  /** The fix a person can propose: replace the entry (modified) or reverse it (removed). */
+  fix: "replace" | "reverse" | null;
+  /** Why no fix is offered, when `fix` is null. */
+  blocked_reason: string | null;
+  /** A `bank_change` fix already waiting in the review queue. */
+  fix_review_item_id: string | null;
+}
+
+export function parseProviderChange(t: Pick<BankTxnRow, "providerChange">): ProviderChange | null {
+  return t.providerChange ? (JSON.parse(t.providerChange) as ProviderChange) : null;
 }
 
 export interface Suggestion {
@@ -307,7 +335,107 @@ export function bankTxnView(t: BankTxnRow, entryStatus: string | null = null): B
     provider_transaction_id: t.providerTransactionId,
     receipt_id: null,
     suggested_receipt_ids: [],
+    provider_change: providerChangeView(parseProviderChange(t)),
   };
+}
+
+function providerChangeView(c: ProviderChange | null): ProviderChangeView | null {
+  if (!c) return null;
+  return {
+    kind: c.kind,
+    date: c.kind === "modified" ? c.date : null,
+    amount: c.kind === "modified" ? c.amount : null,
+    detected_at: c.detected_at,
+    fix: null,
+    blocked_reason: null,
+    fix_review_item_id: null,
+  };
+}
+
+/**
+ * Whether a person can fix a provider change through the review queue. Only an entry this
+ * transaction created on its own (not a transfer, a document, or a match) can be reversed or
+ * replaced for it, and a replacement also needs the simple two-line shape so the new amount has
+ * exactly one place to go.
+ */
+export async function providerChangeFix(
+  db: Reader,
+  t: BankTxnRow,
+): Promise<{ fix: "replace" | "reverse" | null; blocked_reason: string | null }> {
+  const change = parseProviderChange(t);
+  if (!change) return { fix: null, blocked_reason: null };
+  const blocked = (reason: string) => ({ fix: null, blocked_reason: reason });
+  if (!t.matchedEntryId) return blocked("This transaction has no entry.");
+  const e = await getEntry(db, t.matchedEntryId);
+  if (!e) return blocked("This transaction has no entry.");
+  if (e.status !== "posted") return blocked("The entry is not posted yet.");
+  if (e.reversed_by_entry_id) return blocked("The entry has already been reversed.");
+  if (e.source_type === "transfer") return blocked("The entry is part of a transfer.");
+  if (DOCUMENT_SOURCES.includes(e.source_type as SourceType))
+    return blocked("The entry was created by a document. Correct the document instead.");
+  if (e.source_type !== "bank_transaction" || e.source_id !== t.id)
+    return blocked("The entry was recorded elsewhere and matched to this transaction.");
+  const shared = await db
+    .select({ id: org.bankTransactions.id })
+    .from(org.bankTransactions)
+    .where(and(eq(org.bankTransactions.matchedEntryId, e.id), ne(org.bankTransactions.id, t.id)))
+    .get();
+  if (shared) return blocked("The entry is part of a transfer.");
+  const liveReversal = await db
+    .select({ id: org.journalEntries.id })
+    .from(org.journalEntries)
+    .where(
+      and(
+        eq(org.journalEntries.reversesEntryId, e.id),
+        inArray(org.journalEntries.status, ["draft", "pending_review", "posted"]),
+      ),
+    )
+    .get();
+  if (liveReversal) return blocked("A reversal of the entry is already pending.");
+  if (await inCompletedReconciliation(db, e.id))
+    return blocked("The entry is part of a completed reconciliation.");
+  if (change.kind === "removed") return { fix: "reverse", blocked_reason: null };
+  const bank = await mustGetBankAccount(db, t.bankAccountId);
+  const onBank = e.lines.filter((l) => l.account_id === bank.ledgerAccountId);
+  if (e.lines.length !== 2 || onBank.length !== 1)
+    return blocked("Split entries can't be replaced automatically. Open the entry to fix it.");
+  return { fix: "replace", blocked_reason: null };
+}
+
+/** Fill the fix fields of rows that carry a provider change (one query per such row; they are rare). */
+export async function withProviderChanges(db: Reader, views: BankTxnView[]): Promise<BankTxnView[]> {
+  const ids = views.filter((v) => v.provider_change).map((v) => v.id);
+  if (!ids.length) return views;
+  const rows = new Map(
+    (await db.select().from(org.bankTransactions).where(inArray(org.bankTransactions.id, ids)).all()).map(
+      (r) => [r.id, r],
+    ),
+  );
+  const pending = new Map(
+    (
+      await db
+        .select({ id: org.reviewItems.id, itemId: org.reviewItems.itemId })
+        .from(org.reviewItems)
+        .where(
+          and(
+            eq(org.reviewItems.itemType, "bank_change"),
+            eq(org.reviewItems.status, "pending"),
+            inArray(org.reviewItems.itemId, ids),
+          ),
+        )
+        .all()
+    ).map((r) => [r.itemId, r.id]),
+  );
+  for (const v of views) {
+    const row = v.provider_change && rows.get(v.id);
+    if (!row || !v.provider_change) continue;
+    v.provider_change = {
+      ...v.provider_change,
+      ...(await providerChangeFix(db, row)),
+      fix_review_item_id: pending.get(v.id) ?? null,
+    };
+  }
+  return views;
 }
 
 export async function mustGetBankTxn(db: Reader, id: string) {
@@ -322,6 +450,8 @@ export interface BankTxnFilter {
   bucket?: TxnBucket[];
   /** Only transactions with (true) or without (false) a matched or suggested receipt. */
   has_receipt?: boolean;
+  /** Only transactions the bank changed or removed after they were booked (true), or the rest (false). */
+  bank_changed?: boolean;
   q?: string;
   from?: string;
   to?: string;
@@ -349,6 +479,8 @@ export async function listBankTxns(db: Reader, f: BankTxnFilter) {
     const has = sql`exists (select 1 from receipts x where x.matched_bank_txn_id = ${t.id} or (x.status = 'inbox' and x.suggested_bank_txn_id = ${t.id}))`;
     conds.push(f.has_receipt ? has : sql`not ${has}`);
   }
+  if (f.bank_changed !== undefined)
+    conds.push(f.bank_changed ? isNotNull(t.providerChange) : isNull(t.providerChange));
   if (f.from) conds.push(gte(t.date, f.from));
   if (f.to) conds.push(lte(t.date, f.to));
   if (f.cursor) {
@@ -367,9 +499,12 @@ export async function listBankTxns(db: Reader, f: BankTxnFilter) {
   const page = rows.slice(0, limit);
   const last = page[page.length - 1];
   return {
-    data: await withReceipts(
+    data: await withProviderChanges(
       db,
-      page.map((r) => bankTxnView(r.t, r.entryStatus)),
+      await withReceipts(
+        db,
+        page.map((r) => bankTxnView(r.t, r.entryStatus)),
+      ),
     ),
     next_cursor: rows.length > limit && last ? `${last.t.date}|${last.t.id}` : null,
   };
@@ -381,6 +516,8 @@ export interface BankTxnCounts {
   pending: { count: number; total: number };
   categorized: number;
   excluded: number;
+  /** Rows with a provider change notice, whatever their bucket. */
+  bank_changed: number;
 }
 
 /** Counts of transactions per bucket, for the Categorize page's filter pills. */
@@ -395,6 +532,11 @@ export async function countBankTxns(
     .where(and(...accountAndSearchConds(t, f)))
     .groupBy(bucketSql)
     .all();
+  const changed = await db
+    .select({ n: sql<number>`count(*)` })
+    .from(t)
+    .where(and(...accountAndSearchConds(t, f), isNotNull(t.providerChange)))
+    .get();
   const by = new Map(rows.map((r) => [r.bucket, r]));
   const n = (b: TxnBucket) => Number(by.get(b)?.n ?? 0);
   return {
@@ -403,6 +545,7 @@ export async function countBankTxns(
     pending: { count: n("pending"), total: Number(by.get("pending")?.total ?? 0) },
     categorized: n("categorized"),
     excluded: n("excluded"),
+    bank_changed: Number(changed?.n ?? 0),
   };
 }
 
@@ -784,6 +927,7 @@ export async function uncategorizeTx(
     .update(org.bankTransactions)
     .set({ status: "new", matchedEntryId: null, reviewItemId: null, ruleId: null })
     .where(inArray(org.bankTransactions.id, ids));
+  await settleProviderChangesTx(tx, orgId, a, ids);
   await tx
     .update(org.providerPayouts)
     .set({ bankTxnId: null, entryId: null })
@@ -794,6 +938,43 @@ export async function uncategorizeTx(
     targetId: txnId,
     before: { status: t.status, entry_id: t.matchedEntryId },
   });
+}
+
+/**
+ * Rows going back to Categorize with no entry take the bank's word, as the sync does for rows that
+ * were never booked: a changed row takes the bank's date and amount, a removed one is excluded.
+ */
+export async function settleProviderChangesTx(tx: OrgTx, orgId: string, a: ActorInfo, ids: string[]) {
+  if (!ids.length) return;
+  const rows = await tx
+    .select()
+    .from(org.bankTransactions)
+    .where(and(inArray(org.bankTransactions.id, ids), isNotNull(org.bankTransactions.providerChange)))
+    .all();
+  for (const r of rows) {
+    const change = parseProviderChange(r)!;
+    if (change.kind === "modified") {
+      await tx
+        .update(org.bankTransactions)
+        .set({ date: change.date, amount: change.amount, providerChange: null })
+        .where(eq(org.bankTransactions.id, r.id));
+    } else {
+      await tx
+        .update(org.bankTransactions)
+        .set({ status: "excluded", providerChange: null })
+        .where(eq(org.bankTransactions.id, r.id));
+      for (const id of await releaseReceiptsForTxnTx(tx, orgId, a, r.id))
+        await matchForReceiptTx(tx, orgId, a, id);
+    }
+    await appendAudit(tx, orgId, a, {
+      action: "bank_txn.provider_change_settled",
+      targetType: "bank_transaction",
+      targetId: r.id,
+      before: { date: r.date, amount: r.amount, status: "new", provider_change: change },
+      after:
+        change.kind === "modified" ? { date: change.date, amount: change.amount } : { status: "excluded" },
+    });
+  }
 }
 
 // ----------------------------------------------------------------------------- rules & suggestions

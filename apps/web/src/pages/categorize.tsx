@@ -26,22 +26,33 @@ import { useInvalidateReceipts, useReceipt } from "../lib/receipts";
 import { ContactPicker } from "./invoices";
 import { Thumb } from "./receipts";
 
-type Filter = "all" | "todo" | "pending" | "categorized" | "excluded";
+type Filter = "all" | "todo" | "pending" | "categorized" | "excluded" | "changed";
 type Mode = "categorize" | "split" | "transfer" | "match" | "payment";
 
-/** What each filter pill sends as the `bucket` query param; "all" sends none. */
+/**
+ * What each filter pill sends as the `bucket` query param; "all" sends none, and "changed" sends
+ * `bank_changed` instead (see FILTER_QUERY).
+ */
 const FILTER_BUCKET: Record<Filter, string | undefined> = {
   all: undefined,
   todo: "to_categorize",
   pending: "pending",
   categorized: "categorized",
   excluded: "excluded",
+  changed: undefined,
 };
+
+/** The list (and CSV) query params for a filter pill. */
+function filterQuery(f: Filter) {
+  return { bucket: FILTER_BUCKET[f], bank_changed: f === "changed" ? ("true" as const) : undefined };
+}
 
 /** Unknown values fall back to All; the old tab value "new" is kept working as "todo". */
 function normalizeFilter(s: string | undefined): Filter {
   if (s === "new") return "todo";
-  return s === "todo" || s === "pending" || s === "categorized" || s === "excluded" ? s : "all";
+  return s === "todo" || s === "pending" || s === "categorized" || s === "excluded" || s === "changed"
+    ? s
+    : "all";
 }
 
 export function CategorizePage() {
@@ -76,7 +87,7 @@ export function CategorizePage() {
             path: { orgId },
             query: {
               bank_account_id: bankId || undefined,
-              bucket: FILTER_BUCKET[filter],
+              ...filterQuery(filter),
               q: q || undefined,
               limit: 100,
               cursor: pageParam ?? undefined,
@@ -145,7 +156,7 @@ export function CategorizePage() {
               onClick={() =>
                 downloadCsv(orgId, "bank-transactions", {
                   bank_account_id: bankId || undefined,
-                  bucket: FILTER_BUCKET[filter],
+                  ...filterQuery(filter),
                   q: q || undefined,
                 })
               }
@@ -170,6 +181,10 @@ export function CategorizePage() {
               { value: "pending", label: "Pending", count: pending?.count },
               { value: "categorized", label: "Categorized", count: counts.data?.categorized },
               { value: "excluded", label: "Excluded", count: counts.data?.excluded },
+              // Shown only when there is something to look at (or the filter is already on).
+              ...(counts.data?.bank_changed || filter === "changed"
+                ? [{ value: "changed" as const, label: "Bank changed", count: counts.data?.bank_changed }]
+                : []),
             ]}
           />
           <Input
@@ -242,6 +257,8 @@ function TxnRow({
 }) {
   const orgId = useOrgId();
   const ref = useRef<HTMLLIElement>(null);
+  // What the last bank-change action did; kept here because the panel goes away once the notice clears.
+  const [changeNote, setChangeNote] = useState<string | null>(null);
   useEffect(() => {
     if (open) ref.current?.scrollIntoView({ block: "nearest" });
   }, [open]);
@@ -291,6 +308,7 @@ function TxnRow({
             {t.status === "matched" && <Badge tone="blue">Matched</Badge>}
             {t.status === "categorized" && <Badge tone="green">Categorized</Badge>}
             {t.status === "excluded" && <Badge tone="zinc">Excluded</Badge>}
+            {t.provider_change && <ProviderChangeBadge c={t.provider_change} />}
           </span>
         </span>
         <Amount cents={t.amount} className="shrink-0 font-medium" />
@@ -303,6 +321,9 @@ function TxnRow({
           {receiptIds.map((id) => (
             <TxnReceipt key={id} receiptId={id} t={t} />
           ))}
+          {(t.provider_change || changeNote) && (
+            <ProviderChangePanel t={t} orgId={orgId} note={changeNote} onNote={setChangeNote} />
+          )}
           {t.status === "new" && !t.review_item_id ? (
             <Editor key={JSON.stringify(sug)} t={t} accounts={accounts} onDone={onDone} />
           ) : (
@@ -401,6 +422,118 @@ function useInvalidate() {
       qc.invalidateQueries({ queryKey: ["receipts", orgId] }),
     ]);
   };
+}
+
+type ProviderChange = NonNullable<BankTxn["provider_change"]>;
+
+/** The row badge for a booked transaction the bank changed or removed afterwards. */
+function ProviderChangeBadge({ c }: { c: ProviderChange }) {
+  if (c.fix_review_item_id) return <Badge tone="amber">Bank changed · Fix waiting in review</Badge>;
+  return (
+    <Badge tone="amber">
+      {c.kind === "removed"
+        ? "Bank removed this"
+        : `Bank changed this to ${money(c.amount ?? 0)} on ${fmtDate(c.date ?? "")}`}
+    </Badge>
+  );
+}
+
+/** Propose a fix (replacement or reversal, through the review queue) or dismiss the notice. */
+function ProviderChangePanel({
+  t,
+  orgId,
+  note,
+  onNote,
+}: {
+  t: BankTxn;
+  orgId: string;
+  note: string | null;
+  onNote: (s: string | null) => void;
+}) {
+  const { canWrite } = useRole();
+  const invalidate = useInvalidate();
+  const c = t.provider_change;
+  const fix = useMutation({
+    mutationFn: () =>
+      unwrap(
+        api.POST("/api/v1/orgs/{orgId}/bank-transactions/{txnId}/provider-change/fix", {
+          params: { path: { orgId, txnId: t.id } },
+          body: {},
+        }),
+      ),
+    onSuccess: async (r) => {
+      onNote(
+        r.review_item_id
+          ? "The fix is waiting in the review queue."
+          : c?.kind === "removed"
+            ? "The entry was reversed and the transaction excluded."
+            : "The entry was replaced with the bank's date and amount.",
+      );
+      await invalidate();
+    },
+  });
+  const dismiss = useMutation({
+    mutationFn: () =>
+      unwrap(
+        api.POST("/api/v1/orgs/{orgId}/bank-transactions/{txnId}/provider-change/dismiss", {
+          params: { path: { orgId, txnId: t.id } },
+        }),
+      ),
+    onSuccess: async () => {
+      onNote("Dismissed. The entry stays as booked.");
+      await invalidate();
+    },
+  });
+  if (!c) return note ? <Alert kind="success">{note}</Alert> : null;
+  return (
+    <div className="space-y-2 rounded-md bg-amber-50 p-3 text-sm ring-1 ring-amber-200 dark:bg-amber-950 dark:ring-amber-900">
+      <p className="text-amber-900 dark:text-amber-100">
+        {c.kind === "removed"
+          ? "The bank removed this transaction after it was booked."
+          : `The bank changed this transaction to ${money(c.amount ?? 0)} on ${fmtDate(c.date ?? "")}. It was booked as ${money(t.amount)} on ${fmtDate(t.date)}.`}
+      </p>
+      {note && <p className="text-amber-900 dark:text-amber-100">{note}</p>}
+      {c.fix_review_item_id ? (
+        <p className="text-amber-900 dark:text-amber-100">
+          Fix waiting in review.{" "}
+          <Link to="/o/$orgId/accounting/review" params={{ orgId }} className="underline">
+            Open review queue
+          </Link>
+        </p>
+      ) : (
+        <div className="flex flex-wrap items-center gap-3">
+          {c.fix && canWrite && (
+            <Button size="sm" loading={fix.isPending} onClick={() => fix.mutate()}>
+              {c.fix === "replace" ? "Propose replacement" : "Propose reversal"}
+            </Button>
+          )}
+          {!c.fix && c.blocked_reason && (
+            <span className="text-amber-900 dark:text-amber-100">{c.blocked_reason}</span>
+          )}
+          {!c.fix && t.entry_id && (
+            <Link
+              to="/o/$orgId/accounting/entries/$entryId"
+              params={{ orgId, entryId: t.entry_id }}
+              className="underline"
+            >
+              Open entry
+            </Link>
+          )}
+          {canWrite && (
+            <Button
+              size="sm"
+              variant="secondary"
+              loading={dismiss.isPending}
+              onClick={() => dismiss.mutate()}
+            >
+              Dismiss
+            </Button>
+          )}
+        </div>
+      )}
+      <ErrorText error={fix.error ?? dismiss.error} />
+    </div>
+  );
 }
 
 function Done({ t, orgId }: { t: BankTxn; orgId: string }) {

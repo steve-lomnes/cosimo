@@ -30,3 +30,110 @@ jobs:
       - uses: $/.github/actions/setup-bun
       - run: bun install --frozen-lockfile
       - run: bun test packages/core/src/chain.vectors.test.ts packages/core/src/canonical.test.ts
+
+  installers:
+    name: installers (${{ matrix.os }}, ${{ matrix.mode }})
+    runs-on: ${{ matrix.os }}
+    # Same steps as the Linux legs of the installers job in ci.yml (#125).
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-latest, mode: user }
+          - { os: macos-latest, mode: system }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Installs the previous published release with the installer from this checkout, upgrades it
+      # with `cosimo upgrade`, and expects the latest release (#125).
+      - name: Resolve versions
+        id: versions
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tags=$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=20" \
+            --jq '[.[] | select(.draft == false and .prerelease == false) | .tag_name][]')
+          latest=$(printf '%s\n' "$tags" | sed -n 1p)
+          previous=$(printf '%s\n' "$tags" | sed -n 2p)
+          if [ -z "$latest" ] || [ -z "$previous" ]; then
+            echo "::notice::No two published releases in ${GITHUB_REPOSITORY}; skipping the installer test."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # `cosimo upgrade` picks the release GitHub calls latest.
+          api_latest=$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq .tag_name)
+          if [ "$api_latest" != "$latest" ]; then
+            echo "::error::Newest release is $latest but releases/latest is $api_latest"
+            exit 1
+          fi
+          latest=${latest#v}
+          previous=${previous#v}
+          upgrade=true
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+          echo "upgrade=$upgrade" >> "$GITHUB_OUTPUT"
+          echo "latest=$latest" >> "$GITHUB_OUTPUT"
+          echo "previous=$previous" >> "$GITHUB_OUTPUT"
+          echo "Installing $previous; upgrade to $latest: $upgrade"
+      - name: Install previous release
+        if: steps.versions.outputs.skip != 'true'
+        shell: bash
+        env:
+          PREVIOUS: ${{ steps.versions.outputs.previous }}
+          MODE: ${{ matrix.mode }}
+        run: |
+          set -euo pipefail
+          flags="--no-init"
+          bin="$HOME/.local/bin/cosimo"
+          if [ "$MODE" = system ]; then
+            flags="--no-init --system"
+            bin=/usr/local/bin/cosimo
+          fi
+          # shellcheck disable=SC2086
+          COSIMO_VERSION="$PREVIOUS" sh scripts/install.sh $flags 2>&1 | tee install.log
+          grep -q 'checksum OK' install.log
+          if command -v cosign > /dev/null; then grep -q 'signature OK' install.log; fi
+          echo "COSIMO_BIN=$bin" >> "$GITHUB_ENV"
+      - name: Check installed version
+        if: steps.versions.outputs.skip != 'true'
+        shell: bash
+        env:
+          EXPECTED: ${{ steps.versions.outputs.previous }}
+        run: |
+          set -euo pipefail
+          out=$("$COSIMO_BIN" --version)
+          echo "$out"
+          [ "$out" = "cosimo $EXPECTED" ]
+      - name: Init an instance without a service
+        if: steps.versions.outputs.skip != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo '{"admin_email":"ci@example.com","org_name":"CI","data_dir":"'"$RUNNER_TEMP"'/cosimo","service":false,"port":18789}' \
+            | "$COSIMO_BIN" init --answers - --yes --json
+      - name: Upgrade
+        if: steps.versions.outputs.skip != 'true' && steps.versions.outputs.upgrade == 'true'
+        shell: bash
+        env:
+          # Authenticates the release lookup, so shared runner IPs don't hit the API rate limit.
+          COSIMO_UPDATES_GITHUB_TOKEN: ${{ github.token }}
+          MODE: ${{ matrix.mode }}
+        run: |
+          set -euo pipefail
+          if [ "$MODE" = system ]; then
+            sudo --preserve-env=COSIMO_UPDATES_GITHUB_TOKEN "$COSIMO_BIN" upgrade --config "$RUNNER_TEMP/cosimo/config.toml"
+          else
+            "$COSIMO_BIN" upgrade --config "$RUNNER_TEMP/cosimo/config.toml"
+          fi
+      - name: Check upgraded version
+        if: steps.versions.outputs.skip != 'true' && steps.versions.outputs.upgrade == 'true'
+        shell: bash
+        env:
+          EXPECTED: ${{ steps.versions.outputs.latest }}
+        run: |
+          set -euo pipefail
+          out=$("$COSIMO_BIN" --version)
+          echo "$out"
+          [ "$out" = "cosimo $EXPECTED" ]

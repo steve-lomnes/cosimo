@@ -215,6 +215,39 @@ test("a reserve set up in the form shows its due date in the forecast and holds 
   await draw.getByLabel("Pay out for Federal").fill("600");
   await expect(draw.getByRole("button", { name: "Propose draw" })).toBeDisabled();
   await draw.getByRole("button", { name: "Cancel" }).click();
+
+  // Paid from personal accounts: Book is off, the installment is a dimmed row that doesn't lower
+  // Safe to draw, and Safe to draw says how much of it to keep for taxes.
+  await page.getByRole("tab", { name: "Reserves" }).click();
+  await card.getByRole("button", { name: "Edit" }).click();
+  const edit = page.getByRole("dialog");
+  await edit.getByLabel("Paid from").selectOption("personal");
+  await expect(edit.getByLabel("Mode").locator("option", { hasText: "Book" })).toBeDisabled();
+  await edit.getByRole("button", { name: "Save" }).click();
+  await expect(edit).toBeHidden();
+  await expect(card.getByText("Paid personally").first()).toBeVisible();
+  await expect(card.getByRole("columnheader", { name: "Uncovered" })).toBeVisible();
+
+  await page.getByRole("tab", { name: "Forecast" }).click();
+  await expect(safe).toHaveText(usd(3000));
+  // Target 250, less the 100 paid personally.
+  await expect(page.getByTestId("tax-share")).toHaveText(`of which ${usd(150)} to keep for taxes`);
+  const row = page.getByRole("row", { name: /Owner taxes: Federal .*paid personally/ });
+  await expect(row).toHaveAttribute("data-off-balance", "true");
+  await expect(row.getByText("Paid personally", { exact: true })).toBeVisible();
+
+  // A draw keeps the catch-up share by default and records it.
+  await page.getByRole("button", { name: "Plan a draw" }).click();
+  const keep = page.getByRole("dialog");
+  await keep.getByLabel("Amount", { exact: true }).fill("500");
+  await expect(keep.getByLabel(/^Keep for Federal/)).toHaveValue("150.00");
+  await expect(keep.getByLabel("Pay out for Federal")).toHaveCount(0);
+  await keep.getByRole("button", { name: "Propose draw" }).click();
+  await expect(keep.getByTestId("kept-for-taxes")).toContainText(usd(150));
+  await keep.locator("footer").getByRole("button", { name: "Close" }).click();
+  // The 100 was paid before anything was set aside, so it came from elsewhere and still covers:
+  // 150 set aside + 100 paid = the 250 target, and the next draw has nothing to keep.
+  await expect(page.getByTestId("tax-share")).toHaveCount(0);
 });
 
 test("the transaction list: search anywhere, change a planned item in its row, click away, and read the chart", async ({

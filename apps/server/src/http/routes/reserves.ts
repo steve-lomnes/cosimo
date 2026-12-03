@@ -2,22 +2,31 @@
  * Reserves API (#114): money earmarked as a rate of net income per tax year (tax set aside, for
  * example), its true-ups in book mode, and the payments made toward it. Cosimo never computes tax;
  * the rates and due dates are the person's. Configuration applies at once (audited); true-ups and
- * payments from a bank account are entries through the review policy. Everyone in the org reads;
- * writes need Owner or Bookkeeper.
+ * payments from a bank account are entries through the review policy. A reserve paid personally
+ * also keeps set-asides: what draws kept for it (recorded with the draw, or by hand). Everyone in
+ * the org reads; writes need Owner or Bookkeeper.
  */
-import { MAX_RATE_BP, RESERVE_BASES, RESERVE_MODES, TRUE_UP_SCHEDULES } from "@cosimo/core";
+import {
+  MAX_RATE_BP,
+  RESERVE_BASES,
+  RESERVE_MODES,
+  RESERVE_PAID_FROM,
+  TRUE_UP_SCHEDULES,
+} from "@cosimo/core";
 import { createRoute } from "@hono/zod-openapi";
-import type { DrawTrueUp } from "../../services/forecast.ts";
+import { type DrawTrueUp, projectedReserveView } from "../../services/forecast.ts";
 import {
   archiveReserveTx,
   createReserveTx,
   deleteReservePaymentTx,
+  deleteSetAsideTx,
   getReserveConfig,
   listReservePayments,
+  listReserveSetAsides,
   listReserves,
   proposeReserveTrueUpTx,
   recordReservePaymentTx,
-  reserveView,
+  recordSetAsideTx,
   updateReserveTx,
 } from "../../services/reserves.ts";
 import { unprocessable } from "../errors.ts";
@@ -69,6 +78,10 @@ const ReserveSchema = z
     tax_year_start_month: z.number().int(),
     charge_account_id: z.string().nullable().openapi({ description: "Null: the Owner Draw account" }),
     true_up_schedule: z.enum(TRUE_UP_SCHEDULES),
+    paid_from: z.enum(RESERVE_PAID_FROM).openapi({
+      description:
+        "business: installments are business cash outflows. personal: the owner pays from personal accounts, out of draws; installments are listed off the balance and draws keep a tax share (track mode only)",
+    }),
     parts: z.array(PartSchema),
     created_at: z.string(),
     updated_at: z.string(),
@@ -90,6 +103,7 @@ const ReserveFields = {
   tax_year_start_month: z.number().int().min(1).max(12).optional(),
   charge_account_id: Id.nullable().optional(),
   true_up_schedule: z.enum(TRUE_UP_SCHEDULES).optional(),
+  paid_from: z.enum(RESERVE_PAID_FROM).optional(),
   parts: z.array(PartInput).min(1).max(20),
 };
 const ReserveCreate = z.object(ReserveFields).openapi("ReserveInput");
@@ -102,12 +116,23 @@ const StatusFields = {
   target: Cents,
   paid: Cents,
   remaining: Cents.openapi({ description: "target - paid" }),
-  projected_annual: Cents,
+  projected_annual: Cents.openapi({
+    description:
+      "The year's target with the baseline scenario's projected income and expense for the rest of it",
+  }),
   booked: Cents.nullable().openapi({ description: "Book mode: true-ups posted or pending in the tax year" }),
   booked_pending: Cents.nullable(),
   true_up_due: Cents.nullable().openapi({ description: "target - booked" }),
-  held: Cents.nullable().openapi({ description: "booked - paid" }),
+  held: Cents.nullable().openapi({
+    description: "Book mode: booked - paid. Paid personally: set_aside - paid, never below 0",
+  }),
   liability_balance: Cents.nullable(),
+  set_aside: Cents.nullable().openapi({
+    description: "Paid personally: what draws set aside for the tax year",
+  }),
+  uncovered: Cents.nullable().openapi({
+    description: "Paid personally: target - max(set_aside, paid), never below 0",
+  }),
   next_due: NextDue,
 };
 const ReserveViewSchema = z
@@ -124,6 +149,13 @@ const ReserveViewSchema = z
     ),
     totals: z.object(StatusFields),
     true_up_pending: z.boolean(),
+    projected: z
+      .boolean()
+      .openapi({ description: "The baseline scenario's projection was applied (only as of today)" }),
+    assumed_unassigned_items: z.array(z.object({ id: z.string(), name: z.string() })).openapi({
+      description:
+        "Planned items with no account the projection counted as income (money in) or expense (out)",
+    }),
   })
   .openapi("ReserveView");
 
@@ -145,6 +177,24 @@ export const ReservePaymentSchema = z
     can_delete: z.boolean(),
   })
   .openapi("ReservePayment");
+
+export const ReserveSetAsideSchema = z
+  .object({
+    id: z.string(),
+    part_id: z.string(),
+    reserve_id: z.string(),
+    part_label: z.string(),
+    tax_year: z.number().int(),
+    date: z.string(),
+    amount: Cents,
+    entry_id: z.string().nullable().openapi({ description: "The owner-draw entry that set it aside" }),
+    entry_status: z.string().nullable(),
+    note: z.string().nullable(),
+    created_by_actor: z.string(),
+    created_at: z.string(),
+    can_delete: z.boolean(),
+  })
+  .openapi("ReserveSetAside");
 
 const SubmitSchema = z.object({
   entry: EntrySchema,
@@ -261,7 +311,7 @@ export function reserveRoutes() {
       tags,
       summary: "A reserve's target, paid, and remaining for a tax year",
       description:
-        "Net income from the tax year's start to `as_of` (default today), on the org's default basis, times each part's rate. Without `tax_year` it is the year `as_of` falls in.",
+        "Net income from the tax year's start to `as_of` (default today), on the org's default basis, times each part's rate. Without `tax_year` it is the year `as_of` falls in. As of today, `projected_annual` and `next_due` also follow the baseline scenario's projected income and expense.",
       security: bearerSecurity,
       request: {
         params: IdParams,
@@ -274,7 +324,7 @@ export function reserveRoutes() {
     }),
     async (c) => {
       const q = c.req.valid("query");
-      return c.json(await reserveView(c.get("org").handle.db, c.req.valid("param").id, q), 200);
+      return c.json(await projectedReserveView(c.get("org").handle.db, c.req.valid("param").id, q), 200);
     },
   );
 
@@ -390,6 +440,85 @@ export function reserveRoutes() {
       const o = requireWriter(c);
       const { id } = c.req.valid("param");
       await o.handle.write((tx) => deleteReservePaymentTx(tx, o.id, o.actor, id));
+      return c.json({ ok: true as const }, 200);
+    },
+  );
+
+  r.openapi(
+    createRoute({
+      method: "get",
+      path: "/orgs/{orgId}/reserves/{id}/set-asides",
+      tags,
+      summary: "List a reserve's set-asides",
+      security: bearerSecurity,
+      request: {
+        params: IdParams,
+        query: z.object({ tax_year: z.coerce.number().int().min(1900).max(9999).optional() }),
+      },
+      responses: { 200: json(z.object({ data: z.array(ReserveSetAsideSchema) })), ...errorResponses },
+    }),
+    async (c) => {
+      const { tax_year } = c.req.valid("query");
+      return c.json(
+        { data: await listReserveSetAsides(c.get("org").handle.db, c.req.valid("param").id, tax_year) },
+        200,
+      );
+    },
+  );
+
+  r.openapi(
+    createRoute({
+      method: "post",
+      path: "/orgs/{orgId}/reserves/{id}/set-asides",
+      tags,
+      summary: "Record a set-aside by hand",
+      description:
+        "For a reserve paid personally: money the owner kept for a part and tax year from a draw taken outside Cosimo. Applied at once and audited; no entry. 422 `not_personal` for a reserve paid from the business.",
+      security: bearerSecurity,
+      request: {
+        params: IdParams,
+        body: jsonBody(
+          z.object({
+            part_id: Id,
+            tax_year: z.number().int().min(1900).max(9999),
+            date: IsoDate,
+            amount: Cents.refine((n) => n > 0, "Must be positive"),
+            note: z.string().max(500).nullable().optional(),
+          }),
+        ),
+      },
+      responses: { 201: json(ReserveSetAsideSchema, "Created"), ...errorResponses },
+    }),
+    async (c) => {
+      const o = requireWriter(c);
+      const { id } = c.req.valid("param");
+      const b = c.req.valid("json");
+      const out = await o.handle.write(async (tx) => {
+        const cfg = await getReserveConfig(tx, id);
+        if (!cfg.parts.some((p) => p.id === b.part_id))
+          throw unprocessable("That part isn't in this reserve.", "invalid_part");
+        return recordSetAsideTx(tx, o.id, o.actor, b);
+      });
+      return c.json(out, 201);
+    },
+  );
+
+  r.openapi(
+    createRoute({
+      method: "delete",
+      path: "/orgs/{orgId}/reserve-set-asides/{id}",
+      tags,
+      summary: "Delete a set-aside recorded by hand",
+      description:
+        "409 `set_aside_has_entry` for one recorded with an owner draw: rejecting the draw removes it.",
+      security: bearerSecurity,
+      request: { params: IdParams },
+      responses: { 200: json(OkSchema), ...errorResponses },
+    }),
+    async (c) => {
+      const o = requireWriter(c);
+      const { id } = c.req.valid("param");
+      await o.handle.write((tx) => deleteSetAsideTx(tx, o.id, o.actor, id));
       return c.json({ ok: true as const }, 200);
     },
   );

@@ -13,26 +13,42 @@
  * - Paid comes only from `reserve_payments`, which the person attributes to a tax year (a January
  *   payment can belong to the year before). Paid from a bank account, a payment also proposes a
  *   `reserve_payment` entry; rejecting that entry removes the payment record (audited).
+ * - `paid_from` (#142) is `business` (installments are business cash outflows, and what the window
+ *   doesn't pay is held back from draw capacity) or `personal` (the owner pays out of draws, track
+ *   mode only). A personal reserve's installments are listed off the balance, and draws record
+ *   set-asides (`reserve_set_asides`): what each draw kept for the reserve. Coverage is what was
+ *   set aside plus personal payments beyond what was held when they were made (`uncoveredFor`),
+ *   and a draw's tax share catches up on what is uncovered.
+ * - Installments and the projected annual amount follow the actuals plus a scenario's projected
+ *   income and expense (the flows' `pnl`), passed in by services/forecast.ts.
  * - Configuration is a person's (REST and the web); assistants read reserves, propose true-ups, and
  *   record payments, but can't create or change one.
  */
 import {
+  catchUpItems,
   type DueDate,
   dueDateError,
   dueDatesFor,
   type Flow,
   MAX_RATE_BP,
+  type PnlPoint,
+  paidBeyondSetAside,
   partTarget,
-  projectedAnnual,
+  projectedNetIncome,
   RESERVE_BASES,
   RESERVE_MODES,
+  RESERVE_PAID_FROM,
   type ReserveBase,
   type ReserveMode,
+  type ReservePaidFrom,
   reserveFlows,
+  type TaxShareItem,
   TRUE_UP_SCHEDULES,
   type TrueUpSchedule,
   taxYearOf,
   taxYearRange,
+  taxYearsDue,
+  uncoveredFor,
   yearInstallments,
 } from "@cosimo/core";
 import { newId, type OrgDb, type OrgTx, org } from "@cosimo/db";
@@ -57,6 +73,7 @@ type Reader = OrgDb | OrgTx;
 export type ReserveRow = typeof org.reserves.$inferSelect;
 export type PartRow = typeof org.reserveParts.$inferSelect;
 export type PaymentRow = typeof org.reservePayments.$inferSelect;
+export type SetAsideRow = typeof org.reserveSetAsides.$inferSelect;
 
 // ----------------------------------------------------------------------------- views
 
@@ -77,6 +94,7 @@ export interface ReserveConfigView {
   tax_year_start_month: number;
   charge_account_id: string | null;
   true_up_schedule: TrueUpSchedule;
+  paid_from: ReservePaidFrom;
   parts: PartView[];
   created_at: string;
   updated_at: string;
@@ -112,6 +130,7 @@ export function reserveConfigView(r: ReserveRow, parts: PartRow[]): ReserveConfi
     tax_year_start_month: r.taxYearStartMonth,
     charge_account_id: r.chargeAccountId,
     true_up_schedule: r.trueUpSchedule,
+    paid_from: r.paidFrom,
     parts: parts
       .filter((p) => !p.archivedAt)
       .sort((a, b) => a.position - b.position || a.id.localeCompare(b.id))
@@ -200,6 +219,8 @@ export interface ReserveInput {
   tax_year_start_month?: number;
   charge_account_id?: string | null;
   true_up_schedule?: TrueUpSchedule;
+  /** Who pays the installments: the business account, or the owner from personal accounts. */
+  paid_from?: ReservePaidFrom;
   parts: PartInput[];
 }
 
@@ -220,6 +241,14 @@ async function checkReserve(db: Reader, v: Required<Omit<ReserveInput, "parts">>
     throw unprocessable("The true-up schedule is manual or monthly.", "invalid_schedule");
   if (v.true_up_schedule === "monthly" && v.mode !== "book")
     throw unprocessable("Monthly true-ups are for a reserve in book mode.", "invalid_schedule");
+  if (!(RESERVE_PAID_FROM as readonly string[]).includes(v.paid_from))
+    throw unprocessable("Paid from is business or personal.", "invalid_paid_from");
+  // Book mode holds the money as a business liability, which contradicts paying it personally.
+  if (v.paid_from === "personal" && v.mode !== "track")
+    throw unprocessable(
+      "A reserve paid from personal accounts is tracked, not booked: book mode holds the money in the business.",
+      "personal_needs_track",
+    );
   if (!v.parts.length) throw unprocessable("A reserve needs at least one part.", "invalid_parts");
   if (v.charge_account_id) {
     const a = await accountRow(db, v.charge_account_id);
@@ -294,6 +323,7 @@ export async function createReserveTx(tx: OrgTx, orgId: string, a: ActorInfo, in
     tax_year_start_month: input.tax_year_start_month ?? 1,
     charge_account_id: input.charge_account_id ?? null,
     true_up_schedule: input.true_up_schedule ?? "manual",
+    paid_from: input.paid_from ?? "business",
     parts: input.parts,
   } as const;
   await checkReserve(tx, v);
@@ -308,6 +338,7 @@ export async function createReserveTx(tx: OrgTx, orgId: string, a: ActorInfo, in
     taxYearStartMonth: v.tax_year_start_month,
     chargeAccountId: v.charge_account_id,
     trueUpSchedule: v.true_up_schedule,
+    paidFrom: v.paid_from,
     createdBy: a.userId,
   });
   await writeParts(tx, id, input.parts);
@@ -339,6 +370,7 @@ export async function updateReserveTx(
     tax_year_start_month: patch.tax_year_start_month ?? cur.taxYearStartMonth,
     charge_account_id: patch.charge_account_id === undefined ? cur.chargeAccountId : patch.charge_account_id,
     true_up_schedule: patch.true_up_schedule ?? cur.trueUpSchedule,
+    paid_from: patch.paid_from ?? cur.paidFrom,
     parts:
       patch.parts ??
       before.parts.map((p) => ({
@@ -359,6 +391,7 @@ export async function updateReserveTx(
       taxYearStartMonth: v.tax_year_start_month,
       chargeAccountId: v.charge_account_id,
       trueUpSchedule: v.true_up_schedule,
+      paidFrom: v.paid_from,
       updatedAt: new Date().toISOString(),
     })
     .where(eq(org.reserves.id, id));
@@ -393,14 +426,21 @@ export interface PartStatus {
   target: number;
   paid: number;
   remaining: number;
-  /** The year's target if net income keeps its pace. */
+  /** The year's target with the baseline scenario's projected income and expense for the rest of it. */
   projected_annual: number;
   /** Book mode only (null in track mode). */
   booked: number | null;
   booked_pending: number | null;
   true_up_due: number | null;
+  /**
+   * Book mode: booked − paid. Paid personally: set aside − paid, never below 0 (kept for the
+   * reserve, not yet paid). Null otherwise.
+   */
   held: number | null;
   liability_balance: number | null;
+  /** Paid personally only (null otherwise): what draws set aside, and target − max(set aside, paid). */
+  set_aside: number | null;
+  uncovered: number | null;
   next_due: { date: string; amount: number } | null;
 }
 
@@ -416,6 +456,16 @@ export interface ReserveStatus {
   totals: Omit<PartStatus, "part_id" | "label" | "rate_bp">;
   /** Book mode: a true-up of this reserve is waiting in review. */
   true_up_pending: boolean;
+  /** Whether the baseline scenario's projection was applied (only as of today). */
+  projected: boolean;
+  /** Planned items with no account the projection counted as income (money in) or expense (out). */
+  assumed_unassigned_items: { id: string; name: string }[];
+}
+
+/** The baseline scenario's projection a reserve view applies (see services/forecast.ts). */
+export interface ReserveProjection {
+  pnl: PnlPoint[];
+  assumed_unassigned_items: { id: string; name: string }[];
 }
 
 /** Sum of payments per part for one tax year. */
@@ -524,14 +574,86 @@ async function yearNetIncome(
   return netIncome(db, range.start, to, basis);
 }
 
+/** Sum of set-asides per part for one tax year. */
+async function setAsideByPart(db: Reader, partIds: string[], year: number) {
+  if (!partIds.length) return new Map<string, number>();
+  const rows = await db
+    .select({ partId: org.reserveSetAsides.partId, total: sql<number>`sum(${org.reserveSetAsides.amount})` })
+    .from(org.reserveSetAsides)
+    .where(and(inArray(org.reserveSetAsides.partId, partIds), eq(org.reserveSetAsides.taxYear, year)))
+    .groupBy(org.reserveSetAsides.partId)
+    .all();
+  return new Map(rows.map((r) => [r.partId, Number(r.total)]));
+}
+
 /**
- * Target, paid, and remaining for each part (and in book mode booked, held, and the true-up due)
- * for tax year `tax_year`, or the one `as_of` falls in.
+ * Personal payments beyond what was set aside when they were made, per part and tax year
+ * (`paidBeyondSetAside`): part → year → extra. These cover the target as well as set-asides do.
+ */
+async function extraByPartAndYear(db: Reader, partIds: string[]) {
+  const out = new Map<string, Record<number, number>>();
+  if (!partIds.length) return out;
+  type Ev = { date: string; recorded_at: string; kind: "set_aside" | "payment"; amount: number };
+  const events = new Map<string, Ev[]>();
+  const add = (partId: string, year: number, e: Ev) => {
+    const k = `${partId}|${year}`;
+    const list = events.get(k) ?? [];
+    list.push(e);
+    events.set(k, list);
+  };
+  const pay = org.reservePayments;
+  for (const r of await db
+    .select({ partId: pay.partId, year: pay.taxYear, date: pay.date, at: pay.createdAt, amount: pay.amount })
+    .from(pay)
+    .where(inArray(pay.partId, partIds))
+    .all())
+    add(r.partId, r.year, { date: r.date, recorded_at: r.at, kind: "payment", amount: r.amount });
+  const sa = org.reserveSetAsides;
+  for (const r of await db
+    .select({ partId: sa.partId, year: sa.taxYear, date: sa.date, at: sa.createdAt, amount: sa.amount })
+    .from(sa)
+    .where(inArray(sa.partId, partIds))
+    .all())
+    add(r.partId, r.year, { date: r.date, recorded_at: r.at, kind: "set_aside", amount: r.amount });
+  for (const [k, list] of events) {
+    const [partId, year] = k.split("|") as [string, string];
+    const m = out.get(partId) ?? {};
+    m[Number(year)] = paidBeyondSetAside(list);
+    out.set(partId, m);
+  }
+  return out;
+}
+
+/** Payments (or set-asides) of parts per tax year: part → year → total. */
+async function byPartAndYear(db: Reader, table: "payments" | "set_asides", partIds: string[]) {
+  const out = new Map<string, Record<number, number>>();
+  if (!partIds.length) return out;
+  const t = table === "payments" ? org.reservePayments : org.reserveSetAsides;
+  const rows = await db
+    .select({ partId: t.partId, year: t.taxYear, total: sql<number>`sum(${t.amount})` })
+    .from(t)
+    .where(inArray(t.partId, partIds))
+    .groupBy(t.partId, t.taxYear)
+    .all();
+  for (const r of rows) {
+    const m = out.get(r.partId) ?? {};
+    m[r.year] = Number(r.total);
+    out.set(r.partId, m);
+  }
+  return out;
+}
+
+/**
+ * Target, paid, and remaining for each part (and in book mode booked, held, and the true-up due;
+ * paid personally, set aside, held, and uncovered) for tax year `tax_year`, or the one `as_of`
+ * falls in. With `projection` (the baseline scenario's, as of today) the projected annual amount
+ * and the next installment follow it; without one they follow the actuals alone.
  */
 export async function reserveView(
   db: Reader,
   reserveId: string,
   opts: { as_of?: string | null; tax_year?: number | null } = {},
+  projection?: ReserveProjection,
 ): Promise<ReserveStatus> {
   const asOf = opts.as_of ?? today();
   if (!isIsoDate(asOf)) throw unprocessable("Enter a valid date.", "invalid_date");
@@ -542,24 +664,36 @@ export async function reserveView(
   const s = await settingsRow(db);
   const ni = await yearNetIncome(db, range, asOf, s.defaultBasis);
   const book = config.mode === "book";
+  const personal = config.paid_from === "personal";
   const partIds = config.parts.map((p) => p.id);
   const paid = await paidByPart(db, partIds, year);
+  const setAside = personal ? await setAsideByPart(db, partIds, year) : new Map<string, number>();
+  const extra = personal ? await extraByPartAndYear(db, partIds) : new Map<string, Record<number, number>>();
   const accounts = config.parts.map((p) => p.liability_account_id).filter((x): x is string => Boolean(x));
   const booked = book ? await bookedByAccount(db, reserveId, accounts, range.start, range.end) : new Map();
   const balances = book ? await liabilityBalances(db, accounts, asOf) : new Map<string, number>();
+  const pnl = projection?.pnl ?? [];
+  const projectedNi = (through: string) =>
+    projectedNetIncome({ range, today: asOf, actual: ni, pnl, through });
   const parts: PartStatus[] = config.parts.map((p) => {
     const target = partTarget(ni, p.rate_bp);
     const paidAmt = paid.get(p.id) ?? 0;
-    const projected = projectedAnnual(ni, p.rate_bp, range, asOf);
     const next = yearInstallments({
       dates: dueDatesFor(p, year, start),
       asOf,
-      target,
       paid: paidAmt,
-      projected,
+      targetThrough: (d) => partTarget(projectedNi(d), p.rate_bp),
     })[0];
     const b = p.liability_account_id ? booked.get(p.liability_account_id) : undefined;
     const bookedAmt = book ? (b?.booked ?? 0) : null;
+    const cover = personal
+      ? uncoveredFor({
+          target,
+          set_aside: setAside.get(p.id) ?? 0,
+          paid: paidAmt,
+          extra: extra.get(p.id)?.[year] ?? 0,
+        })
+      : null;
     return {
       part_id: p.id,
       label: p.label,
@@ -567,19 +701,23 @@ export async function reserveView(
       target,
       paid: paidAmt,
       remaining: target - paidAmt,
-      projected_annual: projected,
+      projected_annual: partTarget(projectedNi(range.end), p.rate_bp),
       booked: bookedAmt,
       booked_pending: book ? (b?.pending ?? 0) : null,
       true_up_due: bookedAmt === null ? null : target - bookedAmt,
-      held: bookedAmt === null ? null : bookedAmt - paidAmt,
+      held: bookedAmt !== null ? bookedAmt - paidAmt : cover ? cover.held : null,
       liability_balance: book && p.liability_account_id ? (balances.get(p.liability_account_id) ?? 0) : null,
+      set_aside: personal ? (setAside.get(p.id) ?? 0) : null,
+      uncovered: cover ? cover.uncovered : null,
       next_due: next ? { date: next.date, amount: next.amount } : null,
     };
   });
   const sum = (k: "target" | "paid" | "remaining" | "projected_annual") =>
     parts.reduce((t, p) => t + p[k], 0);
-  const sumBook = (k: "booked" | "booked_pending" | "true_up_due" | "held" | "liability_balance") =>
-    book ? parts.reduce((t, p) => t + (p[k] ?? 0), 0) : null;
+  const sumOf = (
+    on: boolean,
+    k: "booked" | "booked_pending" | "true_up_due" | "held" | "liability_balance" | "set_aside" | "uncovered",
+  ) => (on ? parts.reduce((t, p) => t + (p[k] ?? 0), 0) : null);
   const nextDate = parts
     .map((p) => p.next_due?.date)
     .filter((d): d is string => Boolean(d))
@@ -598,11 +736,13 @@ export async function reserveView(
       paid: sum("paid"),
       remaining: sum("remaining"),
       projected_annual: sum("projected_annual"),
-      booked: sumBook("booked"),
-      booked_pending: sumBook("booked_pending"),
-      true_up_due: sumBook("true_up_due"),
-      held: sumBook("held"),
-      liability_balance: sumBook("liability_balance"),
+      booked: sumOf(book, "booked"),
+      booked_pending: sumOf(book, "booked_pending"),
+      true_up_due: sumOf(book, "true_up_due"),
+      held: sumOf(book || personal, "held"),
+      liability_balance: sumOf(book, "liability_balance"),
+      set_aside: sumOf(personal, "set_aside"),
+      uncovered: sumOf(personal, "uncovered"),
       next_due: nextDate
         ? {
             date: nextDate,
@@ -611,51 +751,136 @@ export async function reserveView(
         : null,
     },
     true_up_pending: book ? Boolean(await pendingTrueUp(db, reserveId)) : false,
+    projected: Boolean(projection),
+    assumed_unassigned_items: projection?.assumed_unassigned_items ?? [],
   };
 }
 
 // ----------------------------------------------------------------------------- the forecast
 
+/** Net income per tax year to date, cached across reserves that share a tax year start. */
+function actualsCache(db: Reader, asOf: string, basis: "cash" | "accrual") {
+  const cache = new Map<string, Promise<number>>();
+  return async (start: number, years: number[]) => {
+    const out: Record<number, number> = {};
+    for (const y of years) {
+      const key = `${start}:${y}`;
+      let v = cache.get(key);
+      if (!v) {
+        v = yearNetIncome(db, taxYearRange(y, start), asOf, basis);
+        cache.set(key, v);
+      }
+      out[y] = await v;
+    }
+    return out;
+  };
+}
+
+/** A personal reserve part's share of a draw, with what to show it as. */
+export interface TaxShareLine extends TaxShareItem {
+  reserve_id: string;
+  reserve_name: string;
+  part_label: string;
+}
+
 /**
- * Every active reserve's outflows for the forecast, and for each part what is owed now (to hold
- * back what the window doesn't pay; see `reservesNotInWindow`).
+ * Every active reserve's installments for the forecast, for every tax year with a due date from
+ * `asOf` to `end` (the window's last day), projected from the actuals and `pnl` (the scenario's
+ * flows after overrides, gathered far enough to cover those tax years). Also, for business parts,
+ * what the current year owes now (to hold back what the window doesn't pay; see
+ * `reservesNotInWindow`), and for personal parts what is uncovered as of today (the tax share).
  */
-export async function reserveForecastInputs(db: Reader, asOf: string) {
+export async function reserveForecastInputs(db: Reader, asOf: string, pnl: PnlPoint[], end: string) {
   const flows: Flow[] = [];
   const owed: { id: string; tax_year: number; target: number; paid: number }[] = [];
   const list = await listReserves(db);
-  if (!list.length) return { flows, owed };
+  if (!list.length) return { flows, owed, share: [] as TaxShareLine[] };
   const s = await settingsRow(db);
+  const actuals = actualsCache(db, asOf, s.defaultBasis);
   for (const r of list) {
     const start = r.tax_year_start_month;
     const year = taxYearOf(asOf, start);
-    const range = taxYearRange(year, start);
-    const prev = taxYearRange(year - 1, start);
-    const ni = await yearNetIncome(db, range, asOf, s.defaultBasis);
-    const prevNi = await netIncome(db, prev.start, prev.end, s.defaultBasis);
-    const ids = r.parts.map((p) => p.id);
-    const paid = await paidByPart(db, ids, year);
-    const prevPaid = await paidByPart(db, ids, year - 1);
+    const years = [...new Set([...taxYearsDue(r.parts, start, asOf, end), year])];
+    const actual = await actuals(start, years);
+    const paid = await byPartAndYear(
+      db,
+      "payments",
+      r.parts.map((p) => p.id),
+    );
     flows.push(
       ...reserveFlows({
-        reserve: { id: r.id, name: r.name, tax_year_start_month: start },
+        reserve: { id: r.id, name: r.name, tax_year_start_month: start, paid_from: r.paid_from },
         parts: r.parts.map((p) => ({
           id: p.id,
           label: p.label,
           rate_bp: p.rate_bp,
           due_dates: p.due_dates,
-          paid: paid.get(p.id) ?? 0,
-          prev_paid: prevPaid.get(p.id) ?? 0,
+          paid: paid.get(p.id) ?? {},
         })),
         today: asOf,
-        net_income: ni,
-        prev_net_income: prevNi,
+        end,
+        actual,
+        pnl,
       }),
     );
-    for (const p of r.parts)
-      owed.push({ id: p.id, tax_year: year, target: partTarget(ni, p.rate_bp), paid: paid.get(p.id) ?? 0 });
+    if (r.paid_from === "business")
+      for (const p of r.parts)
+        owed.push({
+          id: p.id,
+          tax_year: year,
+          target: partTarget(actual[year] ?? 0, p.rate_bp),
+          paid: paid.get(p.id)?.[year] ?? 0,
+        });
   }
-  return { flows, owed };
+  return { flows, owed, share: await personalCatchUp(db, asOf, asOf, pnl, actuals) };
+}
+
+/**
+ * What every personal reserve part owes as of a draw on `date` and isn't covered yet, per tax year
+ * with a due date still ahead (R3; see `catchUpItems`), projected with `pnl` through `date`.
+ */
+export async function personalCatchUp(
+  db: Reader,
+  asOf: string,
+  date: string,
+  pnl: PnlPoint[],
+  actuals?: ReturnType<typeof actualsCache>,
+): Promise<TaxShareLine[]> {
+  const list = (await listReserves(db)).filter((r) => r.paid_from === "personal");
+  if (!list.length) return [];
+  const get = actuals ?? actualsCache(db, asOf, (await settingsRow(db)).defaultBasis);
+  const at = date < asOf ? asOf : date;
+  const out: TaxShareLine[] = [];
+  for (const r of list) {
+    const start = r.tax_year_start_month;
+    const years: number[] = [];
+    for (let y = taxYearOf(asOf, start) - 2; y <= taxYearOf(at, start); y++) years.push(y);
+    const ids = r.parts.map((p) => p.id);
+    const paid = await byPartAndYear(db, "payments", ids);
+    const setAside = await byPartAndYear(db, "set_asides", ids);
+    const extra = await extraByPartAndYear(db, ids);
+    const items = catchUpItems({
+      tax_year_start_month: start,
+      parts: r.parts.map((p) => ({
+        id: p.id,
+        label: p.label,
+        rate_bp: p.rate_bp,
+        due_dates: p.due_dates,
+        position: p.position,
+        paid: paid.get(p.id) ?? {},
+        set_aside: setAside.get(p.id) ?? {},
+        extra: extra.get(p.id) ?? {},
+      })),
+      today: asOf,
+      date: at,
+      actual: await get(start, years),
+      pnl,
+    });
+    const labels = new Map(r.parts.map((p) => [p.id, p.label]));
+    for (const it of items)
+      out.push({ ...it, reserve_id: r.id, reserve_name: r.name, part_label: labels.get(it.part_id) ?? "" });
+  }
+  return out;
 }
 
 // ----------------------------------------------------------------------------- true-ups
@@ -958,4 +1183,170 @@ onEntryRejected("reserve_payment", async (tx, orgId, e, a) => {
     before,
     after: { reason: "entry_rejected", entry_id: e.id },
   });
+});
+
+// ----------------------------------------------------------------------------- set-asides
+
+export interface SetAsideView {
+  id: string;
+  part_id: string;
+  reserve_id: string;
+  part_label: string;
+  tax_year: number;
+  date: string;
+  amount: number;
+  /** The owner-draw entry that set it aside; null for one recorded by hand. */
+  entry_id: string | null;
+  entry_status: string | null;
+  note: string | null;
+  created_by_actor: string;
+  created_at: string;
+  /** Only one recorded by hand; one from a draw goes when the draw is rejected. */
+  can_delete: boolean;
+}
+
+async function setAsideView(db: Reader, r: SetAsideRow, part?: PartRow): Promise<SetAsideView> {
+  const pt = part ?? (await mustGetPart(db, r.partId));
+  const e = r.entryId ? await getEntry(db, r.entryId) : null;
+  return {
+    id: r.id,
+    part_id: r.partId,
+    reserve_id: pt.reserveId,
+    part_label: pt.label,
+    tax_year: r.taxYear,
+    date: r.date,
+    amount: r.amount,
+    entry_id: r.entryId,
+    entry_status: e?.status ?? null,
+    note: r.note,
+    created_by_actor: r.createdByActor,
+    created_at: r.createdAt,
+    can_delete: !r.entryId,
+  };
+}
+
+export async function listReserveSetAsides(db: Reader, reserveId: string, taxYear?: number | null) {
+  await mustGetReserve(db, reserveId);
+  const parts = await partsOf(db, reserveId, true);
+  if (!parts.length) return [];
+  const rows = await db
+    .select()
+    .from(org.reserveSetAsides)
+    .where(
+      and(
+        inArray(
+          org.reserveSetAsides.partId,
+          parts.map((p) => p.id),
+        ),
+        taxYear == null ? undefined : eq(org.reserveSetAsides.taxYear, taxYear),
+      ),
+    )
+    .orderBy(asc(org.reserveSetAsides.date), asc(org.reserveSetAsides.id))
+    .all();
+  const byId = new Map(parts.map((p) => [p.id, p]));
+  const out: SetAsideView[] = [];
+  for (const r of rows) out.push(await setAsideView(db, r, byId.get(r.partId)));
+  return out;
+}
+
+export interface SetAsideInput {
+  part_id: string;
+  tax_year: number;
+  date: string;
+  amount: number;
+  note?: string | null;
+}
+
+/** Checks a set-aside: a positive amount for an active part of a reserve paid personally. */
+export async function checkSetAside(db: Reader, input: Omit<SetAsideInput, "date" | "note">) {
+  const part = await mustGetPart(db, input.part_id);
+  const r = await mustGetReserve(db, part.reserveId);
+  if (part.archivedAt || r.archivedAt) throw conflict("That reserve part is archived.", "reserve_archived");
+  if (r.paidFrom !== "personal")
+    throw unprocessable(
+      `${r.name} is paid from the business account; only a reserve paid personally keeps set-asides.`,
+      "not_personal",
+    );
+  if (!Number.isSafeInteger(input.amount) || input.amount <= 0)
+    throw unprocessable("A set-aside must be a positive amount.", "invalid_amount");
+  if (!Number.isInteger(input.tax_year) || input.tax_year < 1900 || input.tax_year > 9999)
+    throw unprocessable("Enter the tax year it is for, such as 2026.", "invalid_tax_year");
+  return part;
+}
+
+/**
+ * Record money set aside for a part of a reserve paid personally: applied at once and audited.
+ * With `entryId` it came with that owner-draw entry (`proposeOwnerDrawTx`); without, it is recorded
+ * by hand for a draw taken outside Cosimo.
+ */
+export async function recordSetAsideTx(
+  tx: OrgTx,
+  orgId: string,
+  a: ActorInfo,
+  input: SetAsideInput,
+  entryId: string | null = null,
+): Promise<SetAsideView> {
+  const part = await checkSetAside(tx, input);
+  if (!isIsoDate(input.date)) throw unprocessable("Enter a valid date.", "invalid_date");
+  const id = newId();
+  await tx.insert(org.reserveSetAsides).values({
+    id,
+    partId: part.id,
+    taxYear: input.tax_year,
+    date: input.date,
+    amount: input.amount,
+    entryId,
+    note: input.note?.trim() || null,
+    createdBy: a.userId,
+    createdByActor: a.actor,
+  });
+  const row = (await tx.select().from(org.reserveSetAsides).where(eq(org.reserveSetAsides.id, id)).get())!;
+  const view = await setAsideView(tx, row, part);
+  await appendAudit(tx, orgId, a, {
+    action: "reserve.set_aside.create",
+    targetType: "reserve_set_aside",
+    targetId: id,
+    after: view,
+  });
+  return view;
+}
+
+/** Delete a set-aside recorded by hand. One from a draw goes when the draw entry is rejected. */
+export async function deleteSetAsideTx(tx: OrgTx, orgId: string, a: ActorInfo, id: string) {
+  const row = await tx.select().from(org.reserveSetAsides).where(eq(org.reserveSetAsides.id, id)).get();
+  if (!row) throw notFound("Set-aside");
+  const before = await setAsideView(tx, row);
+  if (!before.can_delete)
+    throw conflict(
+      "This set-aside came with an owner draw. Rejecting the draw removes it.",
+      "set_aside_has_entry",
+    );
+  await tx.delete(org.reserveSetAsides).where(eq(org.reserveSetAsides.id, id));
+  await appendAudit(tx, orgId, a, {
+    action: "reserve.set_aside.delete",
+    targetType: "reserve_set_aside",
+    targetId: id,
+    before,
+  });
+}
+
+// A rejected owner draw wasn't taken, so nothing was set aside from it: its set-asides go too.
+onEntryRejected("owner_draw", async (tx, orgId, e, a) => {
+  if (e.reverses_entry_id) return;
+  const rows = await tx
+    .select()
+    .from(org.reserveSetAsides)
+    .where(eq(org.reserveSetAsides.entryId, e.id))
+    .all();
+  for (const row of rows) {
+    const before = await setAsideView(tx, row);
+    await tx.delete(org.reserveSetAsides).where(eq(org.reserveSetAsides.id, row.id));
+    await appendAudit(tx, orgId, a, {
+      action: "reserve.set_aside.delete",
+      targetType: "reserve_set_aside",
+      targetId: row.id,
+      before,
+      after: { reason: "entry_rejected", entry_id: e.id },
+    });
+  }
 });

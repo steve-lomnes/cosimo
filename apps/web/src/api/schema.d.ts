@@ -24588,6 +24588,114 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/orgs/{orgId}/forecast/tax-share": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * A draw's tax share
+         * @description For reserves paid personally: what a draw on `date` (default today) should keep for taxes. Per part and tax year with a due date on or after the date, the target as of the date (actuals plus the scenario's projection, never below today's) less max(set aside, paid); `uncovered` is the sum. `items` fill `amount` (default: all of it) by the earliest next due date, then part position.
+         */
+        get: {
+            parameters: {
+                query?: {
+                    date?: string;
+                    amount?: number | null;
+                    scenario_id?: string;
+                };
+                header?: never;
+                path: {
+                    orgId: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["DrawTaxShare"];
+                    };
+                };
+                /** @description Invalid request */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Not authenticated */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Forbidden */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Not found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Conflict */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Rule or invariant violation */
+                422: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Rate limited */
+                429: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/orgs/{orgId}/forecast/draws": {
         parameters: {
             query?: never;
@@ -24599,7 +24707,7 @@ export interface paths {
         put?: never;
         /**
          * Propose an owner draw
-         * @description Debit Owner Draw, credit the bank account's ledger account, through the review policy. The review item carries the forecast as the server computed it. A draw over `draw_capacity` is never refused; `exceeds_capacity` says so. `pay_reserves` pays part of the amount out as reserve payments toward a part and tax year, each its own `reserve_payment` entry from the bank account (in book mode: debit the part's liability, clearing tax money held for the owner); only the remainder is the owner-draw entry, and `draw` is null when the payments take the whole amount. `reimburse_owner` pays back expenses the owner covered personally, recorded against a liability such as Due to Owner: in the same entry as the draw, debit that account (at most its balance owed) and Owner Draw for the rest, credit the bank. The payments and the reimbursement may not add up to more than the amount. `include_true_ups` also proposes a true-up of every book-mode reserve whose booked amount differs from its target (separate entries, each with the snapshot); one already pending is skipped.
+         * @description Debit Owner Draw, credit the bank account's ledger account, through the review policy. The review item carries the forecast as the server computed it. A draw over `draw_capacity` is never refused; `exceeds_capacity` says so. `pay_reserves` pays part of the amount out as reserve payments toward a part and tax year, each its own `reserve_payment` entry from the bank account (in book mode: debit the part's liability, clearing tax money held for the owner); only the remainder is the owner-draw entry, and `draw` is null when the payments take the whole amount. `reimburse_owner` pays back expenses the owner covered personally, recorded against a liability such as Due to Owner: in the same entry as the draw, debit that account (at most its balance owed) and Owner Draw for the rest, credit the bank. The payments and the reimbursement may not add up to more than the amount. `set_aside` records what the owner keeps of the draw for reserves paid personally (see `GET /forecast/tax-share` for the catch-up share): one set-aside per part and tax year, linked to the draw entry, which stays the whole Owner Draw because the cash leaves the business; rejecting the draw removes them. They may not exceed the amount less the payments and the reimbursement; left out, nothing is set aside. `include_true_ups` also proposes a true-up of every book-mode reserve whose booked amount differs from its target (separate entries, each with the snapshot); one already pending is skipped.
          */
         post: {
             parameters: {
@@ -24657,6 +24765,19 @@ export interface paths {
                              */
                             amount: number;
                         } | null;
+                        set_aside?: {
+                            /**
+                             * @description A part of a reserve paid personally
+                             * @example 01J9Z3K5Q7W8X9Y0A1B2C3D4E5
+                             */
+                            part_id: string;
+                            tax_year: number;
+                            /**
+                             * @description Integer minor units (cents)
+                             * @example 12345
+                             */
+                            amount: number;
+                        }[] | null;
                     };
                 };
             };
@@ -24676,6 +24797,7 @@ export interface paths {
                                 status: string | null;
                                 review_item_id: string | null;
                             }[];
+                            set_asides: components["schemas"]["ReserveSetAside"][];
                             forecast_snapshot: components["schemas"]["ForecastSnapshot"];
                             exceeds_capacity: boolean;
                             true_ups: {
@@ -25255,7 +25377,7 @@ export interface paths {
         };
         /**
          * A reserve's target, paid, and remaining for a tax year
-         * @description Net income from the tax year's start to `as_of` (default today), on the org's default basis, times each part's rate. Without `tax_year` it is the year `as_of` falls in.
+         * @description Net income from the tax year's start to `as_of` (default today), on the org's default basis, times each part's rate. Without `tax_year` it is the year `as_of` falls in. As of today, `projected_annual` and `next_due` also follow the baseline scenario's projected income and expense.
          */
         get: {
             parameters: {
@@ -25725,6 +25847,331 @@ export interface paths {
         /**
          * Delete a reserve payment
          * @description Only a payment with no entry, or whose entry was rejected or reversed. A posted entry is in the books: reverse it first.
+         */
+        delete: {
+            parameters: {
+                query?: never;
+                header?: {
+                    /** @description Makes a retry safe: the same key and body replay the first response. */
+                    "Idempotency-Key"?: string;
+                };
+                path: {
+                    orgId: string;
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Ok"];
+                    };
+                };
+                /** @description Invalid request */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Not authenticated */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Forbidden */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Not found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Conflict */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Rule or invariant violation */
+                422: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Rate limited */
+                429: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{orgId}/reserves/{id}/set-asides": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List a reserve's set-asides */
+        get: {
+            parameters: {
+                query?: {
+                    tax_year?: number;
+                };
+                header?: never;
+                path: {
+                    orgId: string;
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            data: components["schemas"]["ReserveSetAside"][];
+                        };
+                    };
+                };
+                /** @description Invalid request */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Not authenticated */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Forbidden */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Not found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Conflict */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Rule or invariant violation */
+                422: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Rate limited */
+                429: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        /**
+         * Record a set-aside by hand
+         * @description For a reserve paid personally: money the owner kept for a part and tax year from a draw taken outside Cosimo. Applied at once and audited; no entry. 422 `not_personal` for a reserve paid from the business.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: {
+                    /** @description Makes a retry safe: the same key and body replay the first response. */
+                    "Idempotency-Key"?: string;
+                };
+                path: {
+                    orgId: string;
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": {
+                        /** @example 01J9Z3K5Q7W8X9Y0A1B2C3D4E5 */
+                        part_id: string;
+                        tax_year: number;
+                        /**
+                         * Format: date
+                         * @example 2026-01-31
+                         */
+                        date: string;
+                        /**
+                         * @description Integer minor units (cents)
+                         * @example 12345
+                         */
+                        amount: number;
+                        note?: string | null;
+                    };
+                };
+            };
+            responses: {
+                /** @description Created */
+                201: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ReserveSetAside"];
+                    };
+                };
+                /** @description Invalid request */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Not authenticated */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Forbidden */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Not found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Conflict */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Rule or invariant violation */
+                422: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Rate limited */
+                429: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{orgId}/reserve-set-asides/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Delete a set-aside recorded by hand
+         * @description 409 `set_aside_has_entry` for one recorded with an owner draw: rejecting the draw removes it.
          */
         delete: {
             parameters: {
@@ -27682,6 +28129,11 @@ export interface components {
                  * @example 12345
                  */
                 amount: number;
+                /**
+                 * @description Of `amount`, what to keep for taxes: what reserves paid personally owe to date and no set-aside or payment covers, at most `amount`
+                 * @example 12345
+                 */
+                tax_share: number;
                 breakdown: {
                     /**
                      * @description Integer minor units (cents)
@@ -27694,10 +28146,15 @@ export interface components {
                      */
                     buffer: number;
                     /**
-                     * @description What reserves owe now (target less paid, per part) that no reserve outflow in the window pays
+                     * @description What business reserves owe now (target less paid, per part) that no reserve outflow in the window pays
                      * @example 12345
                      */
                     reserves_not_in_window: number;
+                    /**
+                     * @description What reserves paid personally owe to date, less what is set aside or paid (uncapped)
+                     * @example 12345
+                     */
+                    personal_reserves_uncovered: number;
                 };
                 /** @description The largest outflows dated on or before the low point */
                 binding: components["schemas"]["ForecastFlow"][];
@@ -27705,6 +28162,21 @@ export interface components {
             drivers: components["schemas"]["ForecastFlow"][];
             attention: components["schemas"]["ForecastAttention"][];
             suggestions: components["schemas"]["ForecastSuggestion"][];
+            /** @description Reserve parts paid personally with something uncovered today, per tax year: what `draw_capacity.tax_share` is made of */
+            tax_share_items: {
+                reserve_id: string;
+                reserve_name: string;
+                part_id: string;
+                part_label: string;
+                tax_year: number;
+                next_due: string;
+                /**
+                 * @description Integer minor units (cents)
+                 * @example 12345
+                 */
+                uncovered: number;
+                position: number;
+            }[];
         };
         /** @description Defaults: {"collection_lag_days":0,"bill_lag_days":0,"min_cash_buffer":0} */
         ForecastAssumptions: {
@@ -27745,6 +28217,17 @@ export interface components {
             due_date?: string | null;
             /** @description Reserve installments: the tax year it belongs to */
             tax_year?: number;
+            /** @description Listed but not counted: it doesn't move the balance, the totals, the low point, or draw capacity. Installments of a reserve paid personally */
+            off_balance?: boolean;
+            /** @description The flow's effect on net income (positive raises it) and the date it counts on, on the books' basis; reserves project their installments from these */
+            pnl?: {
+                date: string;
+                /**
+                 * @description Integer minor units (cents)
+                 * @example 12345
+                 */
+                amount: number;
+            };
         };
         ForecastAttention: {
             /** @enum {string} */
@@ -27957,6 +28440,37 @@ export interface components {
             periods: number;
             created_at: string;
         };
+        DrawTaxShare: {
+            date: string;
+            /**
+             * @description Integer minor units (cents)
+             * @example 12345
+             */
+            uncovered: number;
+            /**
+             * @description Integer minor units (cents)
+             * @example 12345
+             */
+            total: number;
+            items: {
+                reserve_id: string;
+                reserve_name: string;
+                part_id: string;
+                part_label: string;
+                tax_year: number;
+                next_due: string;
+                /**
+                 * @description Integer minor units (cents)
+                 * @example 12345
+                 */
+                uncovered: number;
+                /**
+                 * @description Integer minor units (cents)
+                 * @example 12345
+                 */
+                amount: number;
+            }[];
+        };
         ReservePayment: {
             id: string;
             part_id: string;
@@ -27972,6 +28486,26 @@ export interface components {
             entry_id: string | null;
             entry_status: string | null;
             entry_reversed: boolean;
+            note: string | null;
+            created_by_actor: string;
+            created_at: string;
+            can_delete: boolean;
+        };
+        ReserveSetAside: {
+            id: string;
+            part_id: string;
+            reserve_id: string;
+            part_label: string;
+            tax_year: number;
+            date: string;
+            /**
+             * @description Integer minor units (cents)
+             * @example 12345
+             */
+            amount: number;
+            /** @description The owner-draw entry that set it aside */
+            entry_id: string | null;
+            entry_status: string | null;
             note: string | null;
             created_by_actor: string;
             created_at: string;
@@ -28013,6 +28547,11 @@ export interface components {
                  * @example 12345
                  */
                 amount: number;
+                /**
+                 * @description Of `amount`, what to keep for taxes: what reserves paid personally owe to date and no set-aside or payment covers, at most `amount`
+                 * @example 12345
+                 */
+                tax_share: number;
                 breakdown: {
                     /**
                      * @description Integer minor units (cents)
@@ -28025,10 +28564,15 @@ export interface components {
                      */
                     buffer: number;
                     /**
-                     * @description What reserves owe now (target less paid, per part) that no reserve outflow in the window pays
+                     * @description What business reserves owe now (target less paid, per part) that no reserve outflow in the window pays
                      * @example 12345
                      */
                     reserves_not_in_window: number;
+                    /**
+                     * @description What reserves paid personally owe to date, less what is set aside or paid (uncapped)
+                     * @example 12345
+                     */
+                    personal_reserves_uncovered: number;
                 };
                 /** @description The largest outflows dated on or before the low point */
                 binding: components["schemas"]["ForecastFlow"][];
@@ -28050,6 +28594,11 @@ export interface components {
             charge_account_id: string | null;
             /** @enum {string} */
             true_up_schedule: "manual" | "monthly";
+            /**
+             * @description business: installments are business cash outflows. personal: the owner pays from personal accounts, out of draws; installments are listed off the balance and draws keep a tax share (track mode only)
+             * @enum {string}
+             */
+            paid_from: "business" | "personal";
             parts: components["schemas"]["ReservePart"][];
             created_at: string;
             updated_at: string;
@@ -28081,6 +28630,8 @@ export interface components {
             charge_account_id?: string | null;
             /** @enum {string} */
             true_up_schedule?: "manual" | "monthly";
+            /** @enum {string} */
+            paid_from?: "business" | "personal";
             parts: {
                 /**
                  * @description An existing part to keep; leave out for a new one
@@ -28106,6 +28657,8 @@ export interface components {
             charge_account_id?: string | null;
             /** @enum {string} */
             true_up_schedule?: "manual" | "monthly";
+            /** @enum {string} */
+            paid_from?: "business" | "personal";
             parts?: {
                 /**
                  * @description An existing part to keep; leave out for a new one
@@ -28152,7 +28705,7 @@ export interface components {
                  */
                 remaining: number;
                 /**
-                 * @description Integer minor units (cents)
+                 * @description The year's target with the baseline scenario's projected income and expense for the rest of it
                  * @example 12345
                  */
                 projected_annual: number;
@@ -28172,7 +28725,7 @@ export interface components {
                  */
                 true_up_due: number | null;
                 /**
-                 * @description booked - paid
+                 * @description Book mode: booked - paid. Paid personally: set_aside - paid, never below 0
                  * @example 12345
                  */
                 held: number | null;
@@ -28181,6 +28734,16 @@ export interface components {
                  * @example 12345
                  */
                 liability_balance: number | null;
+                /**
+                 * @description Paid personally: what draws set aside for the tax year
+                 * @example 12345
+                 */
+                set_aside: number | null;
+                /**
+                 * @description Paid personally: target - max(set_aside, paid), never below 0
+                 * @example 12345
+                 */
+                uncovered: number | null;
                 next_due: {
                     date: string;
                     /**
@@ -28207,7 +28770,7 @@ export interface components {
                  */
                 remaining: number;
                 /**
-                 * @description Integer minor units (cents)
+                 * @description The year's target with the baseline scenario's projected income and expense for the rest of it
                  * @example 12345
                  */
                 projected_annual: number;
@@ -28227,7 +28790,7 @@ export interface components {
                  */
                 true_up_due: number | null;
                 /**
-                 * @description booked - paid
+                 * @description Book mode: booked - paid. Paid personally: set_aside - paid, never below 0
                  * @example 12345
                  */
                 held: number | null;
@@ -28236,6 +28799,16 @@ export interface components {
                  * @example 12345
                  */
                 liability_balance: number | null;
+                /**
+                 * @description Paid personally: what draws set aside for the tax year
+                 * @example 12345
+                 */
+                set_aside: number | null;
+                /**
+                 * @description Paid personally: target - max(set_aside, paid), never below 0
+                 * @example 12345
+                 */
+                uncovered: number | null;
                 next_due: {
                     date: string;
                     /**
@@ -28246,6 +28819,13 @@ export interface components {
                 } | null;
             };
             true_up_pending: boolean;
+            /** @description The baseline scenario's projection was applied (only as of today) */
+            projected: boolean;
+            /** @description Planned items with no account the projection counted as income (money in) or expense (out) */
+            assumed_unassigned_items: {
+                id: string;
+                name: string;
+            }[];
         };
     };
     responses: never;

@@ -12,7 +12,11 @@
  *   overrides of other items, and assumption overrides.
  * - Flows come from separate gatherers (`invoiceFlows`, `billFlows`, `templateFlows`,
  *   `pendingEntryFlows`, `plannedFlows`, and reserves' installments from services/reserves.ts).
- *   What a reserve owes now that the window doesn't pay is held back from draw capacity.
+ *   What a business reserve owes now that the window doesn't pay is held back from draw capacity.
+ * - Each gathered flow carries its effect on net income (`pnl`, on the books' basis), and reserves
+ *   project their installments from the actuals plus those effects (#142). The gatherers run to the
+ *   end of the last tax year with a due date in the window, so a whole year can be projected; the
+ *   forecast still ends with the window.
  * - Matching a planned occurrence to an actual invoice, bill, or bank transaction is only ever
  *   suggested; a person (or assistant, in its own scenario) acts on it by creating a link.
  * - An agent (anything but a user) writes only to a scenario its own client created
@@ -35,8 +39,13 @@ import {
   itemOccurrences,
   MAX_FORECAST_PERIODS,
   occurrence,
+  type PnlPoint,
+  reserveHorizon,
   reservesNotInWindow,
   type Schedule,
+  taxShare,
+  taxYearOf,
+  taxYearRange,
 } from "@cosimo/core";
 import { newId, type OrgDb, type OrgTx, org } from "@cosimo/db";
 import { addDays, diffDays, isIsoDate, today } from "@cosimo/shared";
@@ -46,7 +55,7 @@ import type { ActorInfo } from "./actor.ts";
 import { appendAudit } from "./audit.ts";
 import { listBankAccounts, mustGetBankAccount } from "./banking.ts";
 import { mustGetContact } from "./contacts.ts";
-import { openBalance } from "./documents.ts";
+import { lineAmount, openBalance } from "./documents.ts";
 import {
   accountMap,
   balances,
@@ -57,12 +66,21 @@ import {
 } from "./ledger.ts";
 import { bodyOf, scheduleOf, templateDueDate, templateTotal } from "./recurring.ts";
 import {
+  checkSetAside,
+  listReserves,
   type PaymentView,
   pendingTrueUp,
+  personalCatchUp,
   proposeReserveTrueUpTx,
+  type ReserveProjection,
+  type ReserveStatus,
   recordReservePaymentTx,
+  recordSetAsideTx,
   reserveForecastInputs,
   reservesNeedingTrueUp,
+  reserveView,
+  type SetAsideView,
+  type TaxShareLine,
 } from "./reserves.ts";
 
 type Reader = OrgDb | OrgTx;
@@ -207,6 +225,8 @@ export interface ResolvedWindow extends ForecastWindow {
 
 export interface ForecastResult extends ForecastCore {
   as_of: string;
+  /** Personal reserve parts' share of a draw today (see `draw_capacity.tax_share`), uncapped. */
+  tax_share_items: TaxShareLine[];
   currency: string;
   scenario: { id: string; name: string; is_baseline: boolean };
   window: ResolvedWindow & { start: string; end: string };
@@ -1207,7 +1227,10 @@ export async function resolveWindow(db: Reader, spec: WindowSpec = {}): Promise<
 
 // ----------------------------------------------------------------------------- flow gatherers
 
-/** What the gatherers share: today, the window's last day, the assumptions, and the cash accounts. */
+/**
+ * What the gatherers share: today, the last day to gather (the window's, or further for reserves),
+ * the assumptions, the cash accounts, account types, and the books' basis.
+ */
 interface Ctx {
   db: Reader;
   today: string;
@@ -1215,9 +1238,63 @@ interface Ctx {
   assumptions: ForecastAssumptions;
   /** Ledger accounts of cash accounts (not cards or liability-typed ones), the dashboard's split. */
   cashAccounts: Set<string>;
+  accounts: Map<string, { type: string }>;
+  /** The books' default basis: when income and expense count (`pnl`). */
+  basis: "cash" | "accrual";
 }
 
 const clamp = (d: string, t: string) => (d < t ? t : d);
+
+/** The part of an amount that lands on income and expense accounts, by account. */
+function pnlLines(c: Ctx, lines: { account_id: string; amount: number }[]) {
+  let total = 0;
+  for (const l of lines) {
+    const type = c.accounts.get(l.account_id)?.type;
+    if (type === "income" || type === "expense") total += l.amount;
+  }
+  return total;
+}
+
+/** A `pnl` field, or nothing when the amount is 0. */
+const pnlOf = (date: string, amount: number) => (amount ? { pnl: { date, amount } } : {});
+
+/**
+ * Open documents' income and expense lines (invoice lines credit their account, so they raise net
+ * income; bill lines lower it), for the cash basis: id → net income effect of the whole document.
+ */
+async function docPnl(c: Ctx, type: "invoice" | "bill", ids: string[]) {
+  const out = new Map<string, number>();
+  if (c.basis !== "cash" || !ids.length) return out;
+  const rows =
+    type === "invoice"
+      ? await c.db
+          .select({
+            id: org.invoiceLines.invoiceId,
+            account: org.invoiceLines.incomeAccountId,
+            amount: org.invoiceLines.amount,
+          })
+          .from(org.invoiceLines)
+          .where(inArray(org.invoiceLines.invoiceId, ids))
+          .all()
+      : await c.db
+          .select({
+            id: org.billLines.billId,
+            account: org.billLines.expenseAccountId,
+            amount: org.billLines.amount,
+          })
+          .from(org.billLines)
+          .where(inArray(org.billLines.billId, ids))
+          .all();
+  for (const r of rows) {
+    const v = pnlLines(c, [{ account_id: r.account, amount: r.amount }]);
+    out.set(r.id, (out.get(r.id) ?? 0) + (type === "invoice" ? v : -v));
+  }
+  return out;
+}
+
+/** On the cash basis, the share of a document's net income effect its open balance still brings. */
+const scaled = (whole: number, open: number, total: number) =>
+  total > 0 ? Math.round((whole * open) / total) : 0;
 
 async function invoiceFlows(c: Ctx): Promise<{ flows: Flow[]; overdue: AttentionItem[] }> {
   const rows = await c.db
@@ -1235,8 +1312,14 @@ async function invoiceFlows(c: Ctx): Promise<{ flows: Flow[]; overdue: Attention
   const lag = c.assumptions.collection_lag_days;
   const flows: Flow[] = [];
   const overdue: AttentionItem[] = [];
+  // Accrual: the income is already in the actuals. Cash: it counts when the money comes in.
+  const pnl = await docPnl(
+    c,
+    "invoice",
+    rows.map((r) => r.id),
+  );
   for (const r of rows) {
-    const { open } = await openBalance(c.db, "invoice", r.id, true);
+    const { open, doc } = await openBalance(c.db, "invoice", r.id, true);
     if (open <= 0) continue;
     const daysOverdue = Math.max(0, diffDays(c.today, r.dueDate));
     const due = addDays(r.dueDate, lag);
@@ -1251,6 +1334,7 @@ async function invoiceFlows(c: Ctx): Promise<{ flows: Flow[]; overdue: Attention
       target: { type: "invoice", id: r.id },
       days_overdue: daysOverdue,
       due_date: r.dueDate,
+      ...pnlOf(due, scaled(pnl.get(r.id) ?? 0, open, doc.total)),
     });
     if (daysOverdue > 0)
       overdue.push({
@@ -1276,12 +1360,18 @@ async function billFlows(c: Ctx): Promise<Flow[]> {
     .orderBy(asc(org.bills.dueDate))
     .all();
   const flows: Flow[] = [];
+  const pnl = await docPnl(
+    c,
+    "bill",
+    rows.map((r) => r.id),
+  );
   for (const r of rows) {
-    const { open } = await openBalance(c.db, "bill", r.id, true);
+    const { open, doc } = await openBalance(c.db, "bill", r.id, true);
     if (open <= 0) continue;
+    const date = addDays(r.dueDate, c.assumptions.bill_lag_days);
     flows.push({
       id: `bill:${r.id}`,
-      date: clamp(addDays(r.dueDate, c.assumptions.bill_lag_days), c.today),
+      date: clamp(date, c.today),
       amount: -open,
       source: "bill",
       ref: r.id,
@@ -1289,6 +1379,7 @@ async function billFlows(c: Ctx): Promise<Flow[]> {
       firmness: "booked",
       target: { type: "bill", id: r.id },
       due_date: r.dueDate,
+      ...pnlOf(date, scaled(pnl.get(r.id) ?? 0, open, doc.total)),
     });
   }
   return flows;
@@ -1326,16 +1417,32 @@ async function templateFlows(c: Ctx): Promise<Flow[]> {
     let amount: number;
     let hasDue = false;
     let lag = 0;
+    // The net income effect of one run: an entry's lines are debit-positive; an invoice's lines
+    // credit income, a bill's debit expense.
+    let pnl: number;
     if (t.kind === "entry") {
       amount = body.lines.reduce(
         (sum, l) => sum + (c.cashAccounts.has(l.account_id) ? (l.amount ?? 0) : 0),
         0,
+      );
+      pnl = -pnlLines(
+        c,
+        body.lines.map((l) => ({ account_id: l.account_id, amount: l.amount ?? 0 })),
       );
     } else {
       const total = templateTotal(t.kind, body);
       amount = t.kind === "invoice" ? total : -total;
       hasDue = true;
       lag = t.kind === "invoice" ? c.assumptions.collection_lag_days : c.assumptions.bill_lag_days;
+      const lines = pnlLines(
+        c,
+        body.lines.map((l) => ({
+          account_id: l.account_id,
+          amount:
+            t.kind === "invoice" ? lineAmount(l.quantity_milli ?? 1000, l.unit_price ?? 0) : (l.amount ?? 0),
+        })),
+      );
+      pnl = t.kind === "invoice" ? lines : -lines;
     }
     if (amount === 0) continue;
     for (let n = t.nextIndex, k = 0; k < MAX_TEMPLATE_OCCURRENCES; n++, k++) {
@@ -1354,6 +1461,8 @@ async function templateFlows(c: Ctx): Promise<Flow[]> {
         firmness: "scheduled",
         target: { type: "recurring_template", id: t.id },
         due_date: due,
+        // Accrual: on the run date. Cash: when the money moves (an entry moves it on the run date).
+        ...pnlOf(t.kind === "entry" || c.basis === "accrual" ? d : date, pnl),
       });
     }
   }
@@ -1382,17 +1491,40 @@ async function pendingEntryFlows(c: Ctx): Promise<Flow[]> {
     .groupBy(org.journalEntries.id)
     .orderBy(asc(org.journalEntries.date), asc(org.journalEntries.id))
     .all();
-  return rows
-    .filter((r) => Number(r.amount) !== 0)
-    .map((r) => ({
-      id: `pend:${r.id}`,
-      date: clamp(r.date, c.today),
-      amount: Number(r.amount),
-      source: "pending" as const,
-      ref: r.id,
-      label: `${r.sourceType === "owner_draw" ? "Owner draw" : "Waiting in review"}: ${r.memo ?? r.sourceType}`,
-      firmness: "pending" as const,
-    }));
+  const moving = rows.filter((r) => Number(r.amount) !== 0);
+  // Not posted, so not in the actuals: their income and expense lines count on the entry date, on
+  // either basis (debit-positive, so the effect is the negated sum).
+  const pnlIds = [...c.accounts]
+    .filter(([, a]) => a.type === "income" || a.type === "expense")
+    .map(([id]) => id);
+  const pnl = new Map<string, number>();
+  if (moving.length && pnlIds.length) {
+    const lines = await c.db
+      .select({ id: org.journalLines.entryId, total: sql<number>`sum(${org.journalLines.amount})` })
+      .from(org.journalLines)
+      .where(
+        and(
+          inArray(
+            org.journalLines.entryId,
+            moving.map((r) => r.id),
+          ),
+          inArray(org.journalLines.accountId, pnlIds),
+        ),
+      )
+      .groupBy(org.journalLines.entryId)
+      .all();
+    for (const l of lines) pnl.set(l.id, -Number(l.total));
+  }
+  return moving.map((r) => ({
+    id: `pend:${r.id}`,
+    date: clamp(r.date, c.today),
+    amount: Number(r.amount),
+    source: "pending" as const,
+    ref: r.id,
+    label: `${r.sourceType === "owner_draw" ? "Owner draw" : "Waiting in review"}: ${r.memo ?? r.sourceType}`,
+    firmness: "pending" as const,
+    ...pnlOf(r.date, pnl.get(r.id) ?? 0),
+  }));
 }
 
 interface PlannedResult {
@@ -1400,10 +1532,25 @@ interface PlannedResult {
   attention: AttentionItem[];
   /** Unlinked occurrences, for suggested matching. */
   open: { item: ItemRow; date: string }[];
+  /** Planned items with no account, counted as income (money in) or expense (money out). */
+  assumed: { id: string; name: string }[];
+}
+
+/**
+ * A planned item's effect on net income per occurrence: on an income or expense account, money in
+ * raises it and money out lowers it; with no account it is assumed income or expense the same way.
+ * A draw, or an item on an asset, liability, or equity account, has none.
+ */
+function plannedPnl(c: Ctx, it: ItemRow): { amount: number; assumed: boolean } {
+  if (it.kind === "draw") return { amount: 0, assumed: false };
+  const signed = it.direction === "in" ? it.amount : -it.amount;
+  if (!it.accountId) return { amount: signed, assumed: true };
+  const type = c.accounts.get(it.accountId)?.type;
+  return { amount: type === "income" || type === "expense" ? signed : 0, assumed: false };
 }
 
 async function plannedFlows(c: Ctx, items: ItemRow[]): Promise<PlannedResult> {
-  const out: PlannedResult = { flows: [], attention: [], open: [] };
+  const out: PlannedResult = { flows: [], attention: [], open: [], assumed: [] };
   if (!items.length) return out;
   const links = await c.db
     .select()
@@ -1427,8 +1574,11 @@ async function plannedFlows(c: Ctx, items: ItemRow[]): Promise<PlannedResult> {
     // onto today. A one-off entered with a past date is still expected, so it keeps the lookback.
     const added = it.createdAt.slice(0, 10);
     const since = it.unit && added > from ? added : from;
+    const pnl = plannedPnl(c, it);
+    let counted = false;
     for (const d of itemOccurrences(itemSchedule(it), since, c.end)) {
       if (settled.has(`${it.id}|${d}`)) continue;
+      counted = true;
       out.open.push({ item: it, date: d });
       if (d < c.today) pastDue ??= d;
       out.flows.push({
@@ -1441,8 +1591,10 @@ async function plannedFlows(c: Ctx, items: ItemRow[]): Promise<PlannedResult> {
         firmness: it.kind === "draw" ? "draw" : "planned",
         target: { type: "forecast_item", id: it.id },
         last_confirmed_at: it.lastConfirmedAt,
+        ...pnlOf(d, pnl.amount),
       });
     }
+    if (counted && pnl.assumed && pnl.amount) out.assumed.push({ id: it.id, name: it.name });
     if (pastDue)
       out.attention.push({
         kind: "planned_past_due",
@@ -1707,24 +1859,25 @@ async function overlay(db: Reader, scenario: ScenarioRow | null) {
   return { items, overrides, assumptions };
 }
 
-export async function forecast(db: Reader, q: ForecastQuery = {}, asOf = today()): Promise<ForecastResult> {
-  const scenario = await scenarioForRead(db, q.scenario_id);
-  const window = await resolveWindow(db, q);
-  const ov = await overlay(db, scenario);
+/** The gatherers' context: today, the last day to gather, the scenario's assumptions, and the books. */
+async function flowContext(db: Reader, asOf: string, end: string, assumptions: ForecastAssumptions) {
   const cash = await cashAccountIds(db);
-  const settings = await db.select().from(org.orgSettings).where(eq(org.orgSettings.id, 1)).get();
-  const ranges = bucketRanges(asOf, window.bucket, window.periods);
   const c: Ctx = {
     db,
     today: asOf,
-    end: ranges[ranges.length - 1]!.end,
-    assumptions: ov.assumptions,
+    end,
+    assumptions,
     cashAccounts: cash.ids,
+    accounts: await accountMap(db),
+    basis: (await settingsRow(db)).defaultBasis,
   };
+  return { c, openingCash: cash.total };
+}
 
+/** Every gathered flow except reserves', after the scenario's overrides. */
+async function gatherFlows(c: Ctx, ov: Awaited<ReturnType<typeof overlay>>) {
   const inv = await invoiceFlows(c);
   const planned = await plannedFlows(c, ov.items);
-  const reserves = await reserveForecastInputs(db, asOf);
   const flows = applyOverrides(
     [
       ...inv.flows,
@@ -1732,24 +1885,151 @@ export async function forecast(db: Reader, q: ForecastQuery = {}, asOf = today()
       ...(await templateFlows(c)),
       ...(await pendingEntryFlows(c)),
       ...planned.flows,
-      ...reserves.flows,
     ],
     ov.overrides,
   );
+  return { inv, planned, flows };
+}
+
+const pnlPoints = (flows: Flow[]): PnlPoint[] => flows.flatMap((f) => (f.pnl ? [f.pnl] : []));
+
+/**
+ * A scenario's projected net income effects from `asOf` through `horizon` (its flows after
+ * overrides), and the planned items it assumed income or expense for. Reserves project with it.
+ */
+export async function scenarioProjection(
+  db: Reader,
+  scenarioId: string | null | undefined,
+  asOf: string,
+  horizon: string,
+): Promise<ReserveProjection> {
+  const ov = await overlay(db, await scenarioForRead(db, scenarioId));
+  const { c } = await flowContext(db, asOf, horizon, ov.assumptions);
+  const g = await gatherFlows(c, ov);
+  const kept = new Set(g.flows.map((f) => f.ref));
+  return {
+    pnl: pnlPoints(g.flows),
+    assumed_unassigned_items: g.planned.assumed.filter((x) => kept.has(x.id)),
+  };
+}
+
+/**
+ * A reserve's view (`reserveView`) with the baseline scenario's projection, through the end of the
+ * tax year. Only as of today: a past or future `as_of` reads the actuals alone.
+ */
+export async function projectedReserveView(
+  db: Reader,
+  reserveId: string,
+  opts: { as_of?: string | null; tax_year?: number | null } = {},
+  projection?: ReserveProjection,
+): Promise<ReserveStatus> {
+  const asOf = today();
+  if (opts.as_of && opts.as_of !== asOf) return reserveView(db, reserveId, opts);
+  return reserveView(
+    db,
+    reserveId,
+    opts,
+    projection ?? (await scenarioProjection(db, null, asOf, await viewHorizon(db, asOf, opts.tax_year))),
+  );
+}
+
+/** The last day a reserve view projects to: the end of the tax year asked for, or today's, for every reserve. */
+async function viewHorizon(db: Reader, asOf: string, taxYear?: number | null) {
+  let out = asOf;
+  for (const r of await listReserves(db)) {
+    const start = r.tax_year_start_month;
+    const end = taxYearRange(taxYear ?? taxYearOf(asOf, start), start).end;
+    if (end > out) out = end;
+  }
+  return out;
+}
+
+/** Every active reserve's view (`projectedReserveView`), sharing one projection. */
+export async function projectedReserveViews(
+  db: Reader,
+  opts: { as_of?: string | null; tax_year?: number | null } = {},
+): Promise<ReserveStatus[]> {
+  const list = await listReserves(db);
+  if (!list.length) return [];
+  const asOf = today();
+  const projection =
+    opts.as_of && opts.as_of !== asOf
+      ? undefined
+      : await scenarioProjection(db, null, asOf, await viewHorizon(db, asOf, opts.tax_year));
+  const out: ReserveStatus[] = [];
+  for (const r of list) out.push(await projectedReserveView(db, r.id, opts, projection));
+  return out;
+}
+
+/**
+ * The catch-up tax share of a draw on `date` (R3): per personal reserve part and tax year, what is
+ * owed as of the date and not covered, by earliest due date, then part position. `amount` caps it.
+ */
+export async function drawTaxShare(
+  db: Reader,
+  q: { date?: string | null; amount?: number | null; scenario_id?: string | null },
+  asOf = today(),
+) {
+  const date = q.date ?? asOf;
+  if (!isIsoDate(date)) throw unprocessable("Enter a valid date.", "invalid_date");
+  const projection = await scenarioProjection(db, q.scenario_id, asOf, date < asOf ? asOf : date);
+  const lines = await personalCatchUp(db, asOf, date, projection.pnl);
+  const uncovered = lines.reduce((t, x) => t + x.uncovered, 0);
+  const split = taxShare(lines, q.amount ?? uncovered);
+  const byKey = new Map(lines.map((x) => [`${x.part_id}:${x.tax_year}`, x]));
+  return {
+    date,
+    uncovered,
+    total: split.total,
+    items: split.items.map((x) => {
+      const l = byKey.get(`${x.part_id}:${x.tax_year}`)!;
+      return {
+        reserve_id: l.reserve_id,
+        reserve_name: l.reserve_name,
+        part_id: x.part_id,
+        part_label: l.part_label,
+        tax_year: x.tax_year,
+        next_due: l.next_due,
+        uncovered: l.uncovered,
+        amount: x.amount,
+      };
+    }),
+  };
+}
+
+export async function forecast(db: Reader, q: ForecastQuery = {}, asOf = today()): Promise<ForecastResult> {
+  const scenario = await scenarioForRead(db, q.scenario_id);
+  const window = await resolveWindow(db, q);
+  const ov = await overlay(db, scenario);
+  const settings = await db.select().from(org.orgSettings).where(eq(org.orgSettings.id, 1)).get();
+  const ranges = bucketRanges(asOf, window.bucket, window.periods);
+  const end = ranges[ranges.length - 1]!.end;
+  // Reserves project whole tax years, so gather to the end of the last one due in the window.
+  const horizon = reserveHorizon(await listReserves(db), asOf, end);
+  const { c: gc, openingCash } = await flowContext(db, asOf, horizon, ov.assumptions);
+  const c: Ctx = { ...gc, end };
+
+  const g = await gatherFlows(gc, ov);
+  const reserves = await reserveForecastInputs(db, asOf, pnlPoints(g.flows), end);
+  const flows = [...g.flows, ...applyOverrides(reserves.flows, ov.overrides)];
   const core = buildForecast({
     today: asOf,
     window,
-    openingCash: cash.total,
+    openingCash,
     flows,
     assumptions: ov.assumptions,
     // After overrides: an excluded or shifted installment is still owed.
-    reservesNotInWindow: reservesNotInWindow(reserves.owed, flows, c.end),
+    reservesNotInWindow: reservesNotInWindow(reserves.owed, flows, end),
+    personalReservesUncovered: reserves.share.reduce((t, x) => t + x.uncovered, 0),
   });
 
-  const suggestions = await suggestMatches(c, planned.open);
+  const suggestions = await suggestMatches(
+    c,
+    g.planned.open.filter((o) => o.date <= end),
+  );
   const attention: AttentionItem[] = [
-    ...planned.attention,
-    ...inv.overdue,
+    ...g.planned.attention,
+    ...g.inv.overdue,
     ...(await attentionFromBooks(c, ov.items)),
     ...suggestions.map(
       (s): AttentionItem => ({
@@ -1771,10 +2051,11 @@ export async function forecast(db: Reader, q: ForecastQuery = {}, asOf = today()
       ? { id: scenario.id, name: scenario.name, is_baseline: scenario.isBaseline }
       : { id: BASELINE_ALIAS, name: "Baseline", is_baseline: true },
     window: { ...window, start: core.start, end: core.end },
-    opening_cash: cash.total,
+    opening_cash: openingCash,
     assumptions: ov.assumptions,
     attention,
     suggestions,
+    tax_share_items: reserves.share.filter((x) => x.uncovered > 0),
   };
 }
 
@@ -1826,6 +2107,11 @@ export interface DrawPayment {
  *   left, Cr bank for both. It may not exceed what the account owes the owner (its posted balance).
  * - `include_true_ups` also proposes a true-up of every book-mode reserve whose booked amount
  *   differs from its target today, each a separate entry; one already pending is skipped.
+ * - `set_aside` records what the owner keeps of the draw for reserves paid personally (a
+ *   `reserve_set_asides` row per part, linked to the draw entry; rejecting the draw removes them).
+ *   The cash still leaves the business, so the draw entry is the whole Owner Draw. The set-asides
+ *   may not exceed the draw less the reserve payments and the reimbursement. Left out, nothing is
+ *   recorded (the web and MCP fill in the catch-up share; see `drawTaxShare`).
  *
  * The snapshot is computed before anything is proposed, and every resulting proposal carries it.
  */
@@ -1845,10 +2131,12 @@ export async function proposeOwnerDrawTx(
     include_true_ups?: boolean;
     pay_reserves?: { part_id: string; tax_year: number; amount: number }[] | null;
     reimburse_owner?: { account_id: string; amount: number } | null;
+    set_aside?: { part_id: string; tax_year: number; amount: number }[] | null;
   },
 ): Promise<{
   draw: SubmitResult | null;
   payments: DrawPayment[];
+  set_asides: SetAsideView[];
   forecast_snapshot: ForecastSnapshot;
   exceeds_capacity: boolean;
   true_ups: DrawTrueUp[];
@@ -1896,6 +2184,22 @@ export async function proposeOwnerDrawTx(
       back
         ? "The reserve payments and the reimbursement add up to more than the draw."
         : "The reserve payments add up to more than the draw.",
+      "invalid_amount",
+    );
+  const keep = input.set_aside ?? [];
+  let kept = 0;
+  for (const k of keep) {
+    await checkSetAside(tx, k);
+    kept += k.amount;
+  }
+  if (keep.length && input.amount - paid - (back?.amount ?? 0) <= 0)
+    throw unprocessable(
+      "Nothing of the draw is left to set aside: the reserve payments and the reimbursement take all of it.",
+      "nothing_to_set_aside",
+    );
+  if (kept > input.amount - paid - (back?.amount ?? 0))
+    throw unprocessable(
+      "The set-asides are more than the draw less its reserve payments and reimbursement.",
       "invalid_amount",
     );
   const bank = await mustGetBankAccount(tx, input.bank_account_id);
@@ -1967,12 +2271,25 @@ export async function proposeOwnerDrawTx(
           rationale: input.rationale ?? null,
           lockOverrideNote: input.lock_override_note ?? null,
         },
-        { reviewContext },
+        { reviewContext: keep.length ? { ...reviewContext, set_aside: keep } : reviewContext },
       )
     : null;
+  const set_asides: SetAsideView[] = [];
+  if (draw)
+    for (const k of keep)
+      set_asides.push(
+        await recordSetAsideTx(
+          tx,
+          orgId,
+          a,
+          { ...k, date: input.date, note: input.memo?.trim() || null },
+          draw.entry.id,
+        ),
+      );
   return {
     draw,
     payments,
+    set_asides,
     forecast_snapshot: snapshot,
     exceeds_capacity: snapshot.exceeds_capacity,
     true_ups,

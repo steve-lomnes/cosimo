@@ -517,6 +517,7 @@ describe(`reserves in the forecast (${DB_MODE})`, () => {
       low_point: opening - 31_000,
       buffer: 0,
       reserves_not_in_window: 0,
+      personal_reserves_uncovered: 0,
     });
     expect(f.draw_capacity.amount).toBe(opening - 31_000);
 
@@ -667,6 +668,283 @@ describe(`reserves in the forecast (${DB_MODE})`, () => {
     expect((await owner.json("GET", `${o.base}/entries?source_type=reserve_payment`)).body.data).toHaveLength(
       before,
     );
+  });
+});
+
+describe(`reserves paid personally (${DB_MODE})`, () => {
+  /** A track-mode reserve paid personally, its tax year starting this month so dates stay in it. */
+  const personal = (dates = [due(addDays(T, 10))]) => ({
+    name: "Owner taxes",
+    paid_from: "personal",
+    tax_year_start_month: START,
+    parts: [
+      { label: "Federal", rate_bp: 2500, due_dates: dates },
+      { label: "State", rate_bp: 1000, due_dates: dates },
+    ],
+  });
+
+  test("paid_from round-trips; personal with book mode is refused either way", async () => {
+    const o = await freshOrg("Personal Config Co");
+    const b = await reserve(o, twoParts(o, "track"));
+    expect(b.paid_from).toBe("business");
+    const p = await reserve(o, personal());
+    expect(p).toMatchObject({ paid_from: "personal", mode: "track" });
+    expect((await owner.json("GET", `${o.base}/reserves/${p.id}`)).body.paid_from).toBe("personal");
+
+    const bad = await owner.json("POST", `${o.base}/reserves`, {
+      ...twoParts(o, "book"),
+      paid_from: "personal",
+    });
+    expect(bad.status).toBe(422);
+    expect(bad.body.error.code).toBe("personal_needs_track");
+    const toBook = await owner.json("PATCH", `${o.base}/reserves/${p.id}`, {
+      mode: "book",
+      parts: twoParts(o, "book").parts,
+    });
+    expect(toBook.body.error.code).toBe("personal_needs_track");
+    const book = await reserve(o, { ...twoParts(o, "book"), name: "Booked" });
+    expect(
+      (await owner.json("PATCH", `${o.base}/reserves/${book.id}`, { paid_from: "personal" })).body.error.code,
+    ).toBe("personal_needs_track");
+    const back = await owner.json("PATCH", `${o.base}/reserves/${p.id}`, { paid_from: "business" });
+    expect(back.body.paid_from).toBe("business");
+    expect(
+      (await owner.json("POST", `${o.base}/reserves`, { ...personal(), paid_from: "other" })).status,
+    ).toBe(400);
+  });
+
+  test("installments are off the balance, not held back, and Safe to draw shows the tax share", async () => {
+    const o = await freshOrg("Personal Forecast Co");
+    await income(o, 100_000);
+    const r = await reserve(o, personal());
+    const opening = 300_000;
+
+    const f = await getForecast(o);
+    const res = flowsOf(f).filter((x: any) => x.source === "reserve");
+    expect(res.map((x: any) => [x.amount, x.off_balance, x.label])).toEqual([
+      [-25_000, true, `Owner taxes: Federal (tax year ${Y}) (paid personally)`],
+      [-10_000, true, `Owner taxes: State (tax year ${Y}) (paid personally)`],
+    ]);
+    expect(f.low_point.balance).toBe(opening);
+    expect(f.buckets.reduce((t: number, b: any) => t + b.outflow, 0)).toBe(0);
+    expect(f.draw_capacity).toMatchObject({
+      amount: opening,
+      tax_share: 35_000,
+      breakdown: { reserves_not_in_window: 0, personal_reserves_uncovered: 35_000 },
+    });
+    expect(f.tax_share_items.map((x: any) => [x.part_label, x.tax_year, x.uncovered])).toEqual([
+      ["Federal", Y, 25_000],
+      ["State", Y, 10_000],
+    ]);
+    // A window that ends before the due dates still holds nothing back.
+    const week = await getForecast(o, "?bucket=week&periods=1");
+    expect(week.draw_capacity.breakdown.reserves_not_in_window).toBe(0);
+    expect(week.draw_capacity.tax_share).toBe(35_000);
+
+    // A set-aside recorded by hand covers part; a personal payment larger than it covers more.
+    const fed = r.parts[0].id;
+    const sa = await owner.json("POST", `${o.base}/reserves/${r.id}/set-asides`, {
+      part_id: fed,
+      tax_year: Y,
+      date: T,
+      amount: 10_000,
+      note: "Draw taken at the bank",
+    });
+    expect(sa.status).toBe(201);
+    expect(sa.body).toMatchObject({ entry_id: null, can_delete: true, amount: 10_000 });
+    expect((await view(o, r.id)).parts[0]).toMatchObject({
+      target: 25_000,
+      set_aside: 10_000,
+      paid: 0,
+      held: 10_000,
+      uncovered: 15_000,
+      booked: null,
+    });
+    expect((await getForecast(o)).draw_capacity.tax_share).toBe(25_000);
+    await owner.json("POST", `${o.base}/reserves/${r.id}/payments`, {
+      part_id: fed,
+      tax_year: Y,
+      date: T,
+      amount: 12_000,
+    });
+    expect((await view(o, r.id)).parts[0]).toMatchObject({
+      set_aside: 10_000,
+      paid: 12_000,
+      held: 0,
+      uncovered: 13_000,
+    });
+    expect((await view(o, r.id)).totals).toMatchObject({ set_aside: 10_000, uncovered: 23_000 });
+
+    const listed = await owner.json("GET", `${o.base}/reserves/${r.id}/set-asides?tax_year=${Y}`);
+    expect(listed.body.data).toHaveLength(1);
+    expect((await owner.json("DELETE", `${o.base}/reserve-set-asides/${sa.body.id}`)).status).toBe(200);
+    expect((await auditFor(o, "reserve.set_aside.create")).length).toBe(1);
+    expect((await auditFor(o, "reserve.set_aside.delete")).length).toBe(1);
+    expect((await view(o, r.id)).parts[0]).toMatchObject({ set_aside: 0, uncovered: 13_000 });
+
+    // A business reserve keeps no set-asides, and the business one still holds back what it owes.
+    const biz = await reserve(o, { ...twoParts(o, "track"), name: "Business", tax_year_start_month: START });
+    const refused = await owner.json("POST", `${o.base}/reserves/${biz.id}/set-asides`, {
+      part_id: biz.parts[0].id,
+      tax_year: Y,
+      date: T,
+      amount: 1_000,
+    });
+    expect(refused.body.error.code).toBe("not_personal");
+    const both = await getForecast(o, "?bucket=week&periods=1");
+    expect(both.draw_capacity.breakdown).toMatchObject({
+      reserves_not_in_window: 35_000,
+      personal_reserves_uncovered: 23_000,
+    });
+  });
+
+  test("a draw records its set-asides; rejecting it removes them, audited; the catch-up share fills the earliest due first", async () => {
+    const o = await freshOrg("Personal Draw Co");
+    await income(o, 100_000);
+    const r = await reserve(o, personal([due(addDays(T, 20))]));
+    // State is due sooner, so a draw's share fills it first.
+    await owner.json("PATCH", `${o.base}/reserves/${r.id}`, {
+      parts: [
+        { id: r.parts[0].id, label: "Federal", rate_bp: 2500, due_dates: [due(addDays(T, 20))] },
+        { id: r.parts[1].id, label: "State", rate_bp: 1000, due_dates: [due(addDays(T, 10))] },
+      ],
+    });
+    const share = await owner.json("GET", `${o.base}/forecast/tax-share?amount=20000`);
+    expect(share.status).toBe(200);
+    expect(share.body).toMatchObject({ uncovered: 35_000, total: 20_000 });
+    expect(share.body.items.map((x: any) => [x.part_label, x.amount])).toEqual([
+      ["State", 10_000],
+      ["Federal", 10_000],
+    ]);
+
+    // Over MCP, leaving set_aside out keeps the catch-up share of the draw.
+    const token = await mcpToken(o);
+    const d = await call(token, "propose_owner_draw", {
+      date: T,
+      amount: 20_000,
+      bank_account_id: o.bank,
+      rationale: "Monthly draw",
+    });
+    expect(d.isError).toBe(false);
+    expect(d.structuredContent.kept_for_taxes).toBe(20_000);
+    expect(d.structuredContent.set_asides.map((x: any) => [x.part_label, x.amount, x.tax_year])).toEqual([
+      ["State", 10_000, Y],
+      ["Federal", 10_000, Y],
+    ]);
+    const entryId = d.structuredContent.draw.entry_id;
+    expect(d.structuredContent.set_asides.every((x: any) => x.entry_id === entryId && !x.can_delete)).toBe(
+      true,
+    );
+    // The draw entry is still the whole Owner Draw: the cash leaves the business.
+    const de = (await owner.json("GET", `${o.base}/entries/${entryId}`)).body;
+    expect(de.lines.map((l: any) => l.amount).sort((a: number, b: number) => a - b)).toEqual([
+      -20_000, 20_000,
+    ]);
+    expect((await view(o, r.id)).totals).toMatchObject({ set_aside: 20_000, uncovered: 15_000 });
+    // The next share catches up only on what isn't covered.
+    expect((await getForecast(o)).draw_capacity.tax_share).toBe(15_000);
+    const del = await owner.json(
+      "DELETE",
+      `${o.base}/reserve-set-asides/${d.structuredContent.set_asides[0].id}`,
+    );
+    expect(del.body.error.code).toBe("set_aside_has_entry");
+
+    // Rejecting the draw removes its set-asides, audited.
+    const rej = await owner.json(
+      "POST",
+      `${o.base}/review/${d.structuredContent.draw.review_item_id}/reject`,
+      {
+        note: "Not now",
+      },
+    );
+    expect(rej.status).toBe(200);
+    expect((await owner.json("GET", `${o.base}/reserves/${r.id}/set-asides`)).body.data).toEqual([]);
+    const audit = await auditFor(o, "reserve.set_aside.delete");
+    expect(audit).toHaveLength(2);
+    expect(JSON.parse(audit[0]!.afterJson ?? "{}")).toMatchObject({
+      reason: "entry_rejected",
+      entry_id: entryId,
+    });
+
+    // REST: set_aside as given (an empty list keeps nothing), checked against what the draw leaves.
+    const rest = await owner.json("POST", `${o.base}/forecast/draws`, {
+      date: T,
+      amount: 5_000,
+      bank_account_id: o.bank,
+      set_aside: [{ part_id: r.parts[0].id, tax_year: Y, amount: 1_500 }],
+    });
+    expect(rest.status).toBe(201);
+    expect(rest.body.set_asides.map((x: any) => [x.part_id, x.amount, x.entry_id])).toEqual([
+      [r.parts[0].id, 1_500, rest.body.draw.entry.id],
+    ]);
+    const none = await owner.json("POST", `${o.base}/forecast/draws`, {
+      date: T,
+      amount: 5_000,
+      bank_account_id: o.bank,
+    });
+    expect(none.body.set_asides).toEqual([]);
+    const over = await owner.json("POST", `${o.base}/forecast/draws`, {
+      date: T,
+      amount: 1_000,
+      bank_account_id: o.bank,
+      set_aside: [{ part_id: r.parts[0].id, tax_year: Y, amount: 1_001 }],
+    });
+    expect(over.body.error.code).toBe("invalid_amount");
+    const mcpNone = await call(token, "propose_owner_draw", {
+      date: T,
+      amount: 1_000,
+      bank_account_id: o.bank,
+      set_aside: [],
+      rationale: "Nothing kept",
+    });
+    expect(mcpNone.structuredContent.set_asides).toEqual([]);
+  });
+
+  test("the view's projection follows the baseline's planned items, and lists the ones with no account", async () => {
+    const o = await freshOrg("Personal Projection Co");
+    await income(o, 100_000);
+    const soon = addDays(T, 10);
+    const later = addDays(T, 20);
+    const r = await reserve(o, {
+      name: "Taxes",
+      tax_year_start_month: START,
+      parts: [{ label: "Federal", rate_bp: 2500, due_dates: [due(soon), due(later)] }],
+    });
+    const v0 = await view(o, r.id);
+    expect(v0).toMatchObject({ projected: true, assumed_unassigned_items: [] });
+    expect(v0.parts[0]).toMatchObject({
+      target: 25_000,
+      projected_annual: 25_000,
+      next_due: { date: soon, amount: 25_000 },
+    });
+
+    // Planned income between the two dates raises the later installment; it has no account.
+    const it = (
+      await owner.json("POST", `${o.base}/forecast/items`, {
+        name: "Big project",
+        direction: "in",
+        amount: 40_000,
+        start_date: addDays(T, 15),
+      })
+    ).body;
+    const v1 = await view(o, r.id);
+    expect(v1.parts[0]).toMatchObject({ target: 25_000, projected_annual: 35_000 });
+    expect(v1.assumed_unassigned_items).toEqual([{ id: it.id, name: "Big project" }]);
+    const res = flowsOf(await getForecast(o)).filter((x: any) => x.source === "reserve");
+    expect(res.map((x: any) => [x.date, x.amount])).toEqual([
+      [soon, -25_000],
+      [later, -10_000],
+    ]);
+    // Excluding the item in the baseline lowers the later installment again.
+    await owner.json("POST", `${o.base}/forecast/overrides`, {
+      target_type: "forecast_item",
+      target_id: it.id,
+      action: "exclude",
+    });
+    expect(flowsOf(await getForecast(o)).filter((x: any) => x.source === "reserve")).toHaveLength(1);
+    expect((await view(o, r.id)).assumed_unassigned_items).toEqual([]);
+    // A past as_of reads the actuals alone.
+    expect((await view(o, r.id, `?as_of=${addDays(T, -1)}`)).projected).toBe(false);
   });
 });
 

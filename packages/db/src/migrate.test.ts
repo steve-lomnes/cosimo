@@ -321,6 +321,32 @@ test("0011 moves each receipt's file into attachment_links and keeps the receipt
   ).rejects.toThrow(/CHECK/);
 });
 
+test("0016 adds paid_from to existing reserves as business, with its check, and the set-asides table", async () => {
+  const upTo = orgMigrations.findIndex((m) => m.tag === "0016_reserve_paid_from");
+  expect(upTo).toBeGreaterThan(0);
+  await migrate(client, orgMigrations.slice(0, upTo));
+  await client.execute("INSERT INTO reserves (id, name) VALUES ('res1', 'Taxes')");
+  await client.execute(
+    "INSERT INTO reserve_parts (id, reserve_id, label, rate_bp, due_dates_json) VALUES ('part1', 'res1', 'Federal', 2500, '[]')",
+  );
+
+  expect(await migrate(client, orgMigrations.slice(0, upTo + 1))).toEqual(["0016_reserve_paid_from"]);
+  const rows = await client.execute("SELECT id, mode, paid_from FROM reserves");
+  expect(rows.rows.map((r) => [r.id, r.mode, r.paid_from])).toEqual([["res1", "track", "business"]]);
+  await client.execute("UPDATE reserves SET paid_from = 'personal' WHERE id = 'res1'");
+  await expect(client.execute("UPDATE reserves SET paid_from = 'other' WHERE id = 'res1'")).rejects.toThrow(
+    /CHECK/,
+  );
+  await client.execute(
+    "INSERT INTO reserve_set_asides (id, part_id, tax_year, date, amount) VALUES ('sa1', 'part1', 2026, '2026-12-03', 500)",
+  );
+  await expect(
+    client.execute(
+      "INSERT INTO reserve_set_asides (id, part_id, tax_year, date, amount) VALUES ('sa2', 'part1', 2026, '2026-12-03', 0)",
+    ),
+  ).rejects.toThrow(/CHECK/);
+});
+
 test("0001_known_randall (system) backfills is_sample for the existing demo org by name", async () => {
   const sysDir = mkdtempSync(join(tmpdir(), "cosimo-migrate-sys-"));
   const sysClient = createClient({ url: `file:${join(sysDir, "system.db")}` });

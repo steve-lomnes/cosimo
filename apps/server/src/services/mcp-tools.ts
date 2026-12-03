@@ -72,11 +72,13 @@ import {
   archiveItemTx,
   createItemTx,
   createScenarioTx,
+  drawTaxShare,
   forecast,
   itemView,
   listItems,
   listScenarios,
   type OverrideTarget,
+  projectedReserveViews,
   proposeOwnerDrawTx,
   scenarioView,
   setOverrideTx,
@@ -137,7 +139,7 @@ import {
   templateView,
 } from "./recurring.ts";
 import { REPORT_KEYS, runReport } from "./reports.ts";
-import { listReserves, proposeReserveTrueUpTx, recordReservePaymentTx, reserveView } from "./reserves.ts";
+import { proposeReserveTrueUpTx, recordReservePaymentTx } from "./reserves.ts";
 import { listReview, mustGetReview, reviewView, withdrawReviewTx } from "./review.ts";
 import { createRuleTx } from "./rules.ts";
 import type { BlobStore } from "./storage.ts";
@@ -2442,7 +2444,7 @@ tool({
   name: "get_cash_forecast",
   title: "Get the cash forecast",
   description:
-    "The cash forecast from today: opening cash (the cash accounts, not cards), buckets of expected inflows and outflows with their flows, the low point (the lowest balance and its date), and draw_capacity, which is how much the owner can draw now without cash dropping below the cash buffer. To recommend a draw, give draw_capacity.amount, then list draw_capacity.binding (the outflows that set the low point) and the drivers with how firm each is (booked, scheduled, pending, planned, draw), and surface every attention item so the person can correct stale information (a planned item past due, an overdue invoice, a stale bank feed). Open invoices count as coming in on their due date plus the scenario's collection lag (collection_lag_days, default 0), and open bills as going out on their due date plus bill_lag_days (default 0); invoice and bill flows carry due_date, which a shift override never moves. Without scenario_id it is the baseline.",
+    "The cash forecast from today: opening cash (the cash accounts, not cards), buckets of expected inflows and outflows with their flows, the low point (the lowest balance and its date), and draw_capacity, which is how much the owner can draw now without cash dropping below the cash buffer. To recommend a draw, give draw_capacity.amount, then list draw_capacity.binding (the outflows that set the low point) and the drivers with how firm each is (booked, scheduled, pending, planned, draw), and surface every attention item so the person can correct stale information (a planned item past due, an overdue invoice, a stale bank feed). Open invoices count as coming in on their due date plus the scenario's collection lag (collection_lag_days, default 0), and open bills as going out on their due date plus bill_lag_days (default 0); invoice and bill flows carry due_date, which a shift override never moves. Flows with off_balance true are installments of a reserve the owner pays from personal accounts: they are listed (labeled \"paid personally\") but don't change the balance, the low point, or draw_capacity. draw_capacity.tax_share is the part of the capacity to keep for those taxes (what they owe to date that no set-aside or payment covers), and tax_share_items splits it by reserve part and tax year; when you give the capacity, say how much of it to keep for taxes. Reserve installments follow the scenario: actual net income to date plus the income and expense its flows project (each flow's pnl). Without scenario_id it is the baseline.",
   write: false,
   money: true,
   input: z.object({ scenario_id: ScenarioIdArg, ...ForecastWindowArgs }),
@@ -2639,7 +2641,7 @@ tool({
   name: "propose_owner_draw",
   title: "Propose an owner draw",
   description:
-    "Propose an owner draw: debit Owner Draw, credit the chosen bank account, on the date. It goes through the review policy like any entry (for an assistant, the review queue). The server computes the forecast itself and attaches it to the review item (capacity, low point, drivers), so the reviewer sees what the draw was judged against. A draw over draw_capacity is never refused: the result says exceeds_capacity, so tell the person. Pending, it counts as an outflow in the forecast. Call get_cash_forecast first and give the person the capacity. With include_true_ups, it also proposes a true-up of every book-mode reserve whose booked amount differs from its target (separate entries; all are returned in true_ups). With pay_reserves, part of the draw is paid out as reserve payments toward a part and tax year (from the bank account, on the draw's date), each its own entry as record_reserve_payment would record it; in book mode that clears tax money held for the owner in the part's liability account. With reimburse_owner, the draw also pays back expenses the owner covered personally, recorded against a liability such as Due to Owner (at most that account's balance): the same entry debits it, and Owner Draw for the rest. Only the remainder is an Owner Draw entry (none when the payments take the whole amount). The payments and the reimbursement may not add up to more than the amount.",
+    "Propose an owner draw: debit Owner Draw, credit the chosen bank account, on the date. It goes through the review policy like any entry (for an assistant, the review queue). The server computes the forecast itself and attaches it to the review item (capacity, low point, drivers), so the reviewer sees what the draw was judged against. A draw over draw_capacity is never refused: the result says exceeds_capacity, so tell the person. Pending, it counts as an outflow in the forecast. Call get_cash_forecast first and give the person the capacity. With include_true_ups, it also proposes a true-up of every book-mode reserve whose booked amount differs from its target (separate entries; all are returned in true_ups). With pay_reserves, part of the draw is paid out as reserve payments toward a part and tax year (from the bank account, on the draw's date), each its own entry as record_reserve_payment would record it; in book mode that clears tax money held for the owner in the part's liability account. With reimburse_owner, the draw also pays back expenses the owner covered personally, recorded against a liability such as Due to Owner (at most that account's balance): the same entry debits it, and Owner Draw for the rest. Only the remainder is an Owner Draw entry (none when the payments take the whole amount). The payments and the reimbursement may not add up to more than the amount. For reserves the owner pays from personal accounts, set_aside records how much of the draw the owner keeps for each part and tax year (the draw entry is still the whole amount: the cash leaves the business). Leave set_aside out to keep the catch-up tax share (what those reserves owe to date and isn't covered yet, at most what the draw leaves after payments and reimbursement; the forecast's draw_capacity.tax_share), which is what to do unless the person says otherwise; tell the person how much to keep. Pass an empty list to keep nothing. Rejecting the draw removes its set-asides.",
   write: true,
   money: true,
   input: z.object({
@@ -2671,12 +2673,37 @@ tool({
       })
       .optional()
       .describe("Pay back out-of-pocket expenses recorded against this liability as part of the draw."),
+    set_aside: z
+      .array(
+        z.object({
+          part_id: z.string().describe("A part of a reserve paid personally (get_reserves)."),
+          tax_year: z.number().int().min(1900).max(9999),
+          amount: cents("How much of the draw to keep for this part. Positive.", "positive"),
+        }),
+      )
+      .max(50)
+      .optional()
+      .describe(
+        "What the owner keeps of the draw for reserves paid personally. Leave it out for the catch-up tax share; [] for none.",
+      ),
     rationale: Rationale,
   }),
   async run(t, i) {
     requireWriter(t);
-    const out = await t.scope.handle.write((tx) =>
-      proposeOwnerDrawTx(tx, t.scope.id, t.scope.actor, {
+    const out = await t.scope.handle.write(async (tx) => {
+      // Left out: the catch-up share of what the draw leaves after payments and the reimbursement.
+      const left =
+        i.amount -
+        (i.pay_reserves ?? []).reduce((s, p) => s + p.amount, 0) -
+        (i.reimburse_owner?.amount ?? 0);
+      const keep =
+        i.set_aside ??
+        (left > 0
+          ? (await drawTaxShare(tx, { date: i.date, amount: left, scenario_id: i.scenario_id })).items.map(
+              (x) => ({ part_id: x.part_id, tax_year: x.tax_year, amount: x.amount }),
+            )
+          : []);
+      return proposeOwnerDrawTx(tx, t.scope.id, t.scope.actor, {
         date: i.date,
         amount: i.amount,
         bank_account_id: i.bank_account_id,
@@ -2687,8 +2714,9 @@ tool({
         include_true_ups: i.include_true_ups,
         pay_reserves: i.pay_reserves ?? null,
         reimburse_owner: i.reimburse_owner ?? null,
-      }),
-    );
+        set_aside: keep,
+      });
+    });
     // The draw entry, or the first payment's when the payments took the whole amount.
     const first = out.draw ?? out.payments.find((p) => p.result)?.result ?? null;
     return {
@@ -2697,6 +2725,8 @@ tool({
         payment: p.payment,
         ...(p.result ? outcome(p.result) : { status: "recorded", review_item_id: null, entry_id: null }),
       })),
+      set_asides: out.set_asides,
+      kept_for_taxes: out.set_asides.reduce((s, x) => s + x.amount, 0),
       forecast_snapshot: out.forecast_snapshot,
       exceeds_capacity: out.exceeds_capacity,
       true_ups: out.true_ups.map((x) => ({
@@ -2716,7 +2746,7 @@ tool({
   name: "get_reserves",
   title: "Get reserves",
   description:
-    "The reserves the person set up (money set aside as a rate of net income each tax year, such as tax on the owner's share of profit) and where each stands as of a date: per part, the target (rate × net income for the tax year to date, never below 0), paid (payments recorded for that tax year), remaining, the projected annual amount, and the next due date with its amount. In book mode also booked (true-ups posted or waiting in review), true_up_due (target − booked), and held (booked − paid). Cosimo doesn't compute tax: the rates and dates are the person's. You can't create a reserve or change its rates or due dates; the person does that in Cosimo.",
+    "The reserves the person set up (money set aside as a rate of net income each tax year, such as tax on the owner's share of profit) and where each stands as of a date: per part, the target (rate × net income for the tax year to date, never below 0), paid (payments recorded for that tax year), remaining, the projected annual amount, and the next due date with its amount. The projected annual amount and next_due follow the baseline scenario (as of today): actual net income to date plus the income and expense its planned items, templates, and open documents project for the rest of the year; assumed_unassigned_items lists planned items with no account that were counted as income (money in) or expense (money out). In book mode also booked (true-ups posted or waiting in review), true_up_due (target − booked), and held (booked − paid). reserve.paid_from is business (installments come out of the business account) or personal (the owner pays from personal accounts, out of draws; track mode only): then set_aside is what draws kept for the tax year, held is set_aside − paid (never below 0), and uncovered is target − max(set_aside, paid), which the next draw's tax share catches up on. Cosimo doesn't compute tax: the rates and dates are the person's. You can't create a reserve or change its rates, due dates, or paid_from; the person does that in Cosimo.",
   write: false,
   money: true,
   input: z.object({
@@ -2724,10 +2754,10 @@ tool({
     tax_year: z.number().int().min(1900).max(9999).optional().describe("Default: the year as_of falls in."),
   }),
   async run(t, i) {
-    const db = t.scope.handle.db;
-    const data = [];
-    for (const r of await listReserves(db))
-      data.push(await reserveView(db, r.id, { as_of: i.as_of ?? null, tax_year: i.tax_year ?? null }));
+    const data = await projectedReserveViews(t.scope.handle.db, {
+      as_of: i.as_of ?? null,
+      tax_year: i.tax_year ?? null,
+    });
     return { data };
   },
 });
@@ -2760,7 +2790,7 @@ tool({
   name: "record_reserve_payment",
   title: "Record a reserve payment",
   description:
-    "Record a payment toward a reserve part, such as an estimated tax payment, for the tax year it belongs to (a January payment is often for the year before). With from_bank_account_id it proposes an entry: debit the part's liability account (book mode) or the reserve's charge account (track mode), credit the bank account. Without it (paid personally, out of a draw already taken): in track mode only the record is made, applied at once and audited; in book mode it proposes debit the part's liability account, credit the charge account (Owner Draw unless set), because the earlier draw settled the declared distribution. A proposed entry waits in review, and rejecting it removes the payment.",
+    "Record a payment toward a reserve part, such as an estimated tax payment, for the tax year it belongs to (a January payment is often for the year before). With from_bank_account_id it proposes an entry: debit the part's liability account (book mode) or the reserve's charge account (track mode), credit the bank account. Without it (paid personally, out of a draw already taken): in track mode only the record is made, applied at once and audited; in book mode it proposes debit the part's liability account, credit the charge account (Owner Draw unless set), because the earlier draw settled the declared distribution. For a reserve paid personally (reserve.paid_from personal), leave out from_bank_account_id: the payment is assumed to come out of what draws set aside, so it counts against set_aside (covered is the larger of the two). A proposed entry waits in review, and rejecting it removes the payment.",
   write: true,
   money: true,
   input: z.object({

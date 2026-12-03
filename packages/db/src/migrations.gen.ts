@@ -107,5 +107,10 @@ export const orgMigrations: Migration[] = [
     "tag": "0015_bank_provider_change",
     "hash": "12e653be8f5625af5040f1b9f6051edc8848d6788222108f0af965e8cb62464a",
     "sql": "ALTER TABLE `bank_transactions` ADD `provider_change` text;"
+  },
+  {
+    "tag": "0016_reserve_paid_from",
+    "hash": "e4502d0d25ff1e9c17d574e59d3bcf24014b8a961dbbf2d3848a2923670ca49f",
+    "sql": "-- Reserves paid from personal accounts (#142): `reserves.paid_from` and the set-asides draws record.\n-- Migrations run in a transaction with foreign keys on, and reserve_parts references reserves, so\n-- the column is added in place (with its check as a column constraint) instead of rebuilding the\n-- table the way drizzle-kit generates it. Existing reserves get 'business', today's behavior.\nCREATE TABLE `reserve_set_asides` (\n\t`id` text PRIMARY KEY NOT NULL,\n\t`part_id` text NOT NULL,\n\t`tax_year` integer NOT NULL,\n\t`date` text NOT NULL,\n\t`amount` integer NOT NULL,\n\t`entry_id` text,\n\t`note` text,\n\t`created_by` text,\n\t`created_by_actor` text DEFAULT 'user' NOT NULL,\n\t`created_at` text DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')) NOT NULL,\n\tFOREIGN KEY (`part_id`) REFERENCES `reserve_parts`(`id`) ON UPDATE no action ON DELETE no action,\n\tFOREIGN KEY (`entry_id`) REFERENCES `journal_entries`(`id`) ON UPDATE no action ON DELETE no action,\n\tCONSTRAINT \"reserve_set_asides_amount_pos\" CHECK(\"reserve_set_asides\".\"amount\" > 0)\n);\n--> statement-breakpoint\nCREATE INDEX `reserve_set_asides_part_idx` ON `reserve_set_asides` (`part_id`,`tax_year`);--> statement-breakpoint\nCREATE INDEX `reserve_set_asides_entry_idx` ON `reserve_set_asides` (`entry_id`);--> statement-breakpoint\nALTER TABLE `reserves` ADD `paid_from` text DEFAULT 'business' NOT NULL CONSTRAINT \"reserves_paid_from_ck\" CHECK(\"paid_from\" in ('business','personal'));"
   }
 ];

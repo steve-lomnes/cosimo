@@ -46,7 +46,13 @@ import { flowMatches, parseQuery } from "../lib/forecast-search";
 import { centsToDecimal, fmtDate, money, todayIso, tryParseCents } from "../lib/format";
 import { useAccounts } from "../lib/ledger";
 import { useOrgId, useRole } from "../lib/org";
-import { useInvalidateReserves, useReserves, useReserveViews } from "../lib/reserves";
+import {
+  fillTaxShare,
+  useDrawTaxShare,
+  useInvalidateReserves,
+  useReserves,
+  useReserveViews,
+} from "../lib/reserves";
 import { ContactPicker } from "./invoices";
 import { ForecastTabs } from "./reserves";
 
@@ -290,6 +296,13 @@ function Figures({ f }: { f: Forecast }) {
             : "Low point less the buffer"
         }
         strong
+        detail={
+          cap.tax_share > 0 && (
+            <p className="text-xs font-medium text-amber-700 dark:text-amber-300" data-testid="tax-share">
+              of which {money(cap.tax_share, cur)} to keep for taxes
+            </p>
+          )
+        }
       >
         <span data-testid="safe-to-draw">
           <Amount cents={cap.amount} currency={cur} />
@@ -303,11 +316,14 @@ function Figure({
   label,
   hint,
   strong,
+  detail,
   children,
 }: {
   label: string;
   hint: string;
   strong?: boolean;
+  /** A line under the figure, such as Safe to draw's tax share. */
+  detail?: React.ReactNode;
   children: React.ReactNode;
 }) {
   return (
@@ -319,6 +335,7 @@ function Figure({
     >
       <p className="text-xs text-zinc-500">{label}</p>
       <p className="mt-1 text-2xl font-semibold">{children}</p>
+      {detail}
       <p className="text-xs text-zinc-500">{hint}</p>
     </div>
   );
@@ -714,7 +731,8 @@ function TransactionList({
     return f.buckets.map((b) => ({
       bucket: b,
       flows: b.flows.map((flow) => {
-        bal += flow.amount;
+        // An installment paid personally is listed but doesn't move the business's cash.
+        if (!flow.off_balance) bal += flow.amount;
         return { flow, balance: bal };
       }),
     }));
@@ -730,8 +748,9 @@ function TransactionList({
   const shown = rows.map((g) => ({ ...g, flows: g.flows.filter((r) => keep(r.flow)) }));
   const all = rows.flatMap((g) => g.flows);
   const hits = shown.flatMap((g) => g.flows);
-  const inTotal = hits.reduce((t, r) => t + Math.max(0, r.flow.amount), 0);
-  const outTotal = hits.reduce((t, r) => t + Math.max(0, -r.flow.amount), 0);
+  const counted = hits.filter((r) => !r.flow.off_balance);
+  const inTotal = counted.reduce((t, r) => t + Math.max(0, r.flow.amount), 0);
+  const outTotal = counted.reduce((t, r) => t + Math.max(0, -r.flow.amount), 0);
   const cur = f.currency;
   const chipBtn = (on: boolean) =>
     cx(
@@ -846,9 +865,11 @@ function TransactionList({
                       <Fragment key={flow.id}>
                         <tr
                           data-open-flow={open || undefined}
+                          data-off-balance={flow.off_balance || undefined}
                           className={cx(
                             "border-t border-zinc-100 dark:border-zinc-800",
                             open && "bg-brand-50/50 dark:bg-zinc-800/50",
+                            flow.off_balance && "opacity-60",
                           )}
                         >
                           <td className={cx(td, "whitespace-nowrap text-zinc-600 dark:text-zinc-400")}>
@@ -866,6 +887,7 @@ function TransactionList({
                             >
                               <SourceChipLabel flow={flow} />
                               <span className="font-medium">{flow.label}</span>
+                              {flow.off_balance && <Badge tone="zinc">Paid personally</Badge>}
                               {/* The chip already says Planned or Draw; say how firm only when it adds something. */}
                               {(FIRMNESS_LABEL[flow.firmness] !== SOURCE_CHIP[flow.source] ||
                                 flow.days_overdue) && (
@@ -2224,10 +2246,11 @@ interface BookingPreview {
 const nameStartsDueTo = (name: string) => name.trim().toLowerCase().startsWith("due to");
 
 /**
- * Propose an owner draw. Part of it can pay out tax money set aside in a reserve (each its own
- * reserve payment entry) or pay the owner back for expenses recorded against a "Due to" liability
- * (in the draw's own entry); the rest is an ordinary Owner Draw. "How it books" shows the entries
- * before anything is proposed.
+ * Propose an owner draw. Part of it can pay out tax money set aside in a business reserve (each its
+ * own reserve payment entry) or pay the owner back for expenses recorded against a "Due to"
+ * liability (in the draw's own entry); the rest is an ordinary Owner Draw. For reserves paid
+ * personally, "Keep for taxes" records how much of the draw the owner keeps (set-asides), defaulting
+ * to the catch-up share. "How it books" shows the entries before anything is proposed.
  */
 function DrawDialog({
   f,
@@ -2244,7 +2267,10 @@ function DrawDialog({
   const banks = useBankAccounts(orgId);
   const accounts = useAccounts(orgId, { balances: true });
   const reserves = useReserves(orgId);
-  const active = (reserves.data ?? []).filter((r) => !r.archived_at);
+  const all = (reserves.data ?? []).filter((r) => !r.archived_at);
+  // Business reserves can be paid out of the draw; personal ones keep a share of it instead.
+  const active = all.filter((r) => r.paid_from !== "personal");
+  const hasPersonal = all.some((r) => r.paid_from === "personal");
   const views = useReserveViews(
     orgId,
     active.map((r) => r.id),
@@ -2258,6 +2284,8 @@ function DrawDialog({
   const [trueUps, setTrueUps] = useState(false);
   const [dueToId, setDueToId] = useState("");
   const [reimburse, setReimburse] = useState("");
+  const [keepEdits, setKeepEdits] = useState<Record<string, string>>({});
+  const share = useDrawTaxShare(orgId, date, scenarioId, hasPersonal);
   const bank = bankId || cash[0]?.id || "";
   const bankName = cash.find((b) => b.id === bank)?.name ?? "the bank account";
   const cents = tryParseCents(amount);
@@ -2306,6 +2334,16 @@ function DrawDialog({
   const overOwed = dueTo != null && reimbursed > dueTo.owed;
   const badReimburse = reimburseCents == null || reimburseCents < 0 || overOwed;
   const trueUpParts = parts.filter((p) => p.trueUpDue !== 0 && p.liability);
+
+  // Keep for taxes: each personal part's catch-up share of what the draw leaves, unless edited.
+  const keepKey = (x: { part_id: string; tax_year: number }) => `${x.part_id}:${x.tax_year}`;
+  const keeps = fillTaxShare(share.data?.items ?? [], Math.max(0, rest)).map((x) => {
+    const edit = keepEdits[keepKey(x)];
+    return { ...x, keep: edit === undefined ? x.amount : edit.trim() === "" ? 0 : tryParseCents(edit) };
+  });
+  const badKeep = keeps.some((x) => x.keep == null || x.keep < 0);
+  const kept = keeps.reduce((t, x) => t + Math.max(0, x.keep ?? 0), 0);
+  const overKeep = kept > Math.max(0, rest);
 
   const preview: BookingPreview[] = [];
   if (trueUps)
@@ -2372,7 +2410,16 @@ function DrawDialog({
         amount: reimbursed,
         note: "Pays back expenses you covered personally",
       });
-    if (rest > 0) lines.push({ side: "Dr", account: ownerDraw, amount: rest, note: "Ordinary owner draw" });
+    if (rest > 0)
+      lines.push({
+        side: "Dr",
+        account: ownerDraw,
+        amount: rest,
+        note:
+          kept > 0
+            ? `Ordinary owner draw; you keep ${money(kept, cur)} of it for taxes`
+            : "Ordinary owner draw",
+      });
     lines.push({ side: "Cr", account: bankName, amount: reimbursed + Math.max(0, rest) });
     preview.push({
       key: "draw",
@@ -2401,6 +2448,9 @@ function DrawDialog({
                 amount: payoutOf(p.partId)!,
               })),
             reimburse_owner: dueTo && reimbursed > 0 ? { account_id: dueTo.id, amount: reimbursed } : null,
+            set_aside: keeps
+              .filter((x) => (x.keep ?? 0) > 0)
+              .map((x) => ({ part_id: x.part_id, tax_year: x.tax_year, amount: x.keep! })),
           },
         }),
       ),
@@ -2437,6 +2487,7 @@ function DrawDialog({
       ]
     : [];
   const anyReview = proposed.some((p) => p.review);
+  const keptDone = done ? done.set_asides.reduce((t, x) => t + x.amount, 0) : 0;
   return (
     <Modal
       open
@@ -2452,7 +2503,9 @@ function DrawDialog({
             </Button>
             <Button
               loading={save.isPending}
-              disabled={!cents || cents <= 0 || !bank || overSplit || badPayout || badReimburse}
+              disabled={
+                !cents || cents <= 0 || !bank || overSplit || badPayout || badReimburse || badKeep || overKeep
+              }
               onClick={() => save.mutate()}
             >
               Propose draw
@@ -2482,6 +2535,15 @@ function DrawDialog({
                 </li>
               ))}
             </ul>
+            {keptDone > 0 && (
+              <p data-testid="kept-for-taxes">
+                Keep <strong>{money(keptDone, cur)}</strong> of it for taxes:{" "}
+                {done!.set_asides
+                  .map((x) => `${x.part_label} ${x.tax_year} ${money(x.amount, cur)}`)
+                  .join(", ")}
+                .
+              </p>
+            )}
             {anyReview && (
               <Link to="/o/$orgId/accounting/review" params={{ orgId }} className="underline">
                 Open the review queue
@@ -2491,8 +2553,11 @@ function DrawDialog({
         ) : (
           <>
             <p className="text-sm text-zinc-500">
-              Safe to draw now: <strong>{money(f.draw_capacity.amount, cur)}</strong>. A draw over that is
-              still proposed; the reviewer sees the forecast.
+              Safe to draw now: <strong>{money(f.draw_capacity.amount, cur)}</strong>
+              {f.draw_capacity.tax_share > 0 && (
+                <>, of which {money(f.draw_capacity.tax_share, cur)} to keep for taxes</>
+              )}
+              . A draw over that is still proposed; the reviewer sees the forecast.
             </p>
             <Field label="From bank account">
               {(id) => (
@@ -2592,6 +2657,54 @@ function DrawDialog({
                       (set aside what the rate says for net income to date)
                     </span>
                   </label>
+                )}
+              </section>
+            )}
+
+            {keeps.length > 0 && (
+              <section className="space-y-2" aria-label="Keep for taxes">
+                <h3 className="text-sm font-medium text-zinc-700 dark:text-zinc-300">Keep for taxes</h3>
+                <p className="text-xs text-zinc-500">
+                  You pay these from personal accounts. Keep this much of the draw for them: what they owe to
+                  date and earlier draws didn't keep, the soonest due first. The whole draw still leaves{" "}
+                  {bankName}.
+                </p>
+                {keeps.map((x) => {
+                  const key = keepKey(x);
+                  return (
+                    <div key={key} className="flex flex-wrap items-end gap-3">
+                      <div className="min-w-36 flex-1 text-sm">
+                        <div className="font-medium">
+                          {x.reserve_name}: {x.part_label} {x.tax_year}
+                        </div>
+                        <div className="text-xs text-zinc-500">
+                          Uncovered: {money(x.uncovered, cur)} · due {fmtDate(x.next_due)}
+                        </div>
+                      </div>
+                      <Field
+                        label="Keep"
+                        className="w-32"
+                        error={x.keep == null || x.keep < 0 ? "Enter an amount." : null}
+                      >
+                        {(id) => (
+                          <Input
+                            id={id}
+                            inputMode="decimal"
+                            placeholder="0.00"
+                            aria-label={`Keep for ${x.part_label} ${x.tax_year}`}
+                            value={keepEdits[key] ?? centsToDecimal(x.amount)}
+                            onChange={(e) => setKeepEdits((cur) => ({ ...cur, [key]: e.target.value }))}
+                          />
+                        )}
+                      </Field>
+                    </div>
+                  );
+                })}
+                {overKeep && (
+                  <Alert kind="error">
+                    You'd keep {money(kept, cur)}, more than the {money(Math.max(0, rest), cur)} the draw
+                    leaves.
+                  </Alert>
                 )}
               </section>
             )}

@@ -11,7 +11,16 @@ import { registeredJobs, type Scheduler } from "../src/jobs/scheduler.ts";
 import { clearWebhookKeys, handleWebhook, plaidCents, syncConnection } from "../src/services/plaid.ts";
 import { type Jwk, type PlaidAccount, PlaidError, setPlaidFactory } from "../src/services/plaid-client.ts";
 import { type FakeItem, FakePlaid } from "./fake-plaid.ts";
-import { addMember, type Client, createOrg, createTestEnv, DB_MODE, login, type TestEnv } from "./harness.ts";
+import {
+  addMember,
+  type Client,
+  createOrg,
+  createTestEnv,
+  DB_MODE,
+  login,
+  type TestEnv,
+  tokenClient,
+} from "./harness.ts";
 
 // ----------------------------------------------------------------------------- webhook signing
 
@@ -984,5 +993,286 @@ describe(`bank feed sync status and sync_bank_feed (${DB_MODE})`, () => {
     expect(r.status).toBe(200);
     expect(r.body.connection.new_accounts_available).toBe(false);
     expect((await auditRows("bank_connection.add_accounts")).length).toBe(2);
+  });
+});
+
+describe(`bank changed notices (#13, ${DB_MODE})`, () => {
+  let cOrg: string;
+  let item: FakeItem;
+  let connId: string;
+  let chk: string;
+  let bankLedger: string;
+  let expense: string;
+  let income: string;
+  let proposer: Client;
+  const cbase = () => `/api/v1/orgs/${cOrg}`;
+  const sync = () => syncConnection(env.ctx, cOrg, connId);
+  const list = async (query = "") =>
+    (await owner.json("GET", `${cbase()}/bank-transactions?bank_account_id=${chk}${query}`)).body
+      .data as any[];
+  const byPlaid = async (pid: string) => (await list()).find((t) => t.provider_transaction_id === pid);
+  const counts = async () =>
+    (await owner.json("GET", `${cbase()}/bank-transactions/counts?bank_account_id=${chk}`)).body;
+  const entry = async (id: string) => (await owner.json("GET", `${cbase()}/entries/${id}`)).body;
+  const fix = (c: Client, id: string, body: Record<string, unknown> = {}) =>
+    c.json("POST", `${cbase()}/bank-transactions/${id}/provider-change/fix`, body);
+  const dismiss = (c: Client, id: string) =>
+    c.json("POST", `${cbase()}/bank-transactions/${id}/provider-change/dismiss`, {});
+  const categorize = async (id: string, splits: { account_id: string; amount: number }[]) => {
+    const r = await owner.json("POST", `${cbase()}/bank-transactions/${id}/categorize`, { splits });
+    expect(r.status).toBe(200);
+    // Above the review threshold even an owner's categorization waits for approval.
+    const reviewId = r.body.review?.review_item_id;
+    if (reviewId)
+      expect((await owner.json("POST", `${cbase()}/review/${reviewId}/approve`, {})).status).toBe(200);
+    expect((await owner.json("GET", `${cbase()}/bank-transactions/${id}`)).body.status).toBe("categorized");
+    return r.body.entry.id as string;
+  };
+  const audits = async (targetId: string) => {
+    const h = await env.ctx.orgs.mustOpen(cOrg);
+    return (
+      await h.client.execute({
+        sql: "select action, actor, before_json from audit_log where target_id = ? order by seq",
+        args: [targetId],
+      })
+    ).rows;
+  };
+  const modify = (pid: string, amount: number, date: string) =>
+    item.modify({
+      transaction_id: pid,
+      account_id: "c-chk",
+      amount,
+      date,
+      name: pid.toUpperCase(),
+      pending: false,
+    });
+
+  test("setup: a connected checking account with booked transactions", async () => {
+    await env.ctx.settings.set("plaid", {
+      enabled: true,
+      env: "sandbox",
+      client_id: "cid-instance",
+      secret: "instance-secret-value",
+      webhook_url: "",
+      sync_cooldown_seconds: 0,
+      refresh_enabled: false,
+    });
+    cOrg = await createOrg(env, owner, "Changes Co");
+    const n = fake.newItem([
+      { account_id: "c-chk", name: "Change Checking", mask: "7777", type: "depository", subtype: "checking" },
+    ]);
+    item = n.item;
+    for (const [id, amount] of [
+      ["c1", 20],
+      ["c2", 30],
+      ["c3", 40],
+      ["c4", 3000],
+      ["c5", 50],
+      ["c6", 60],
+      ["c7", 70],
+      ["c8", 2600],
+    ] as const)
+      item.add({ transaction_id: id, account_id: "c-chk", amount });
+    const r = await owner.json("POST", `${cbase()}/plaid/exchange`, { public_token: n.publicToken });
+    expect(r.status).toBe(201);
+    connId = r.body.connection.id;
+    chk = r.body.connection.accounts[0].id;
+    bankLedger = (
+      (await owner.json("GET", `${cbase()}/bank-accounts`)).body.data.find((b: any) => b.id === chk) as any
+    ).ledger_account_id;
+    const accts = (await owner.json("GET", `${cbase()}/accounts`)).body.data as any[];
+    expense = accts.find((a) => a.type === "expense").id;
+    income = accts.find((a) => a.code === "4000").id;
+    for (const pid of ["c1", "c2", "c3", "c4", "c5", "c7"]) {
+      const t = await byPlaid(pid);
+      await categorize(t.id, [{ account_id: expense, amount: -t.amount }]);
+    }
+    const c6 = await byPlaid("c6");
+    await categorize(c6.id, [
+      { account_id: expense, amount: 4000 },
+      { account_id: income, amount: 2000 },
+    ]);
+    const tok = await owner.json("POST", "/api/v1/tokens", {
+      org_id: cOrg,
+      name: "assistant",
+      role: "bookkeeper",
+      propose_only: true,
+    });
+    proposer = tokenClient(env, tok.body.token);
+    expect((await counts()).bank_changed).toBe(0);
+  });
+
+  test("a change to a booked row marks it; the filter and the count find it", async () => {
+    modify("c1", 25, "2026-03-05");
+    const s = await sync();
+    expect(s.modified).toBe(0);
+    const c1 = await byPlaid("c1");
+    expect(c1).toMatchObject({ amount: -2000, date: "2026-03-02", status: "categorized" });
+    expect(c1.provider_change).toMatchObject({
+      kind: "modified",
+      date: "2026-03-05",
+      amount: -2500,
+      fix: "replace",
+      blocked_reason: null,
+      fix_review_item_id: null,
+    });
+    expect(c1.provider_change.detected_at).toBeTruthy();
+    const changed = await list("&bank_changed=true");
+    expect(changed.map((t) => t.id)).toEqual([c1.id]);
+    expect((await list("&bank_changed=false")).map((t) => t.id)).not.toContain(c1.id);
+    expect(await counts()).toMatchObject({ bank_changed: 1, categorized: 7 });
+    const one = (await owner.json("GET", `${cbase()}/bank-transactions/${c1.id}`)).body;
+    expect(one.provider_change).toMatchObject({ kind: "modified", fix: "replace" });
+  });
+
+  test("a removal wins over a modify; a modify back to the booked values clears a change", async () => {
+    modify("c2", 31, "2026-03-06");
+    item.remove("c2");
+    modify("c3", 41, "2026-03-07");
+    await sync();
+    expect((await byPlaid("c2")).provider_change).toMatchObject({ kind: "removed", fix: "reverse" });
+    expect((await byPlaid("c3")).provider_change).toMatchObject({ kind: "modified", amount: -4100 });
+    modify("c2", 32, "2026-03-08");
+    modify("c3", 40, "2026-03-02");
+    await sync();
+    expect((await byPlaid("c2")).provider_change).toMatchObject({ kind: "removed" });
+    expect((await byPlaid("c3")).provider_change).toBeNull();
+  });
+
+  test("an owner's replacement applies at once: new entry on the bank's date and amount", async () => {
+    const c1 = await byPlaid("c1");
+    const oldEntry = c1.entry_id;
+    const r = await fix(owner, c1.id, { rationale: "Tip added" });
+    expect(r.status).toBe(200);
+    expect(r.body.review_item_id).toBeNull();
+    expect(r.body.transaction).toMatchObject({ date: "2026-03-05", amount: -2500, provider_change: null });
+    const next = r.body.transaction.entry_id;
+    expect(next).not.toBe(oldEntry);
+    expect((await entry(oldEntry)).reversed_by_entry_id).toBeTruthy();
+    const e = await entry(next);
+    expect(e).toMatchObject({
+      status: "posted",
+      date: "2026-03-05",
+      source_type: "bank_transaction",
+      source_id: c1.id,
+    });
+    expect(e.lines.find((l: any) => l.account_id === bankLedger).amount).toBe(-2500);
+    expect(e.lines.find((l: any) => l.account_id === expense).amount).toBe(2500);
+    expect((await audits(c1.id)).map((a) => a.action)).toContain("bank_txn.provider_change_fixed");
+
+    // Undo afterwards reverses the replacement: the source link points at this row.
+    const u = await owner.json("POST", `${cbase()}/bank-transactions/${c1.id}/undo`, {});
+    expect(u.status).toBe(200);
+    expect(u.body.transaction).toMatchObject({ status: "new", entry_id: null });
+    expect((await entry(next)).reversed_by_entry_id).toBeTruthy();
+  });
+
+  test("above the threshold the fix waits in review; reject brings the actions back, approve applies", async () => {
+    modify("c4", 3100, "2026-03-09");
+    await sync();
+    const c4 = await byPlaid("c4");
+    const p = await fix(owner, c4.id);
+    expect(p.status).toBe(200);
+    const reviewId = p.body.review_item_id;
+    expect(reviewId).toBeTruthy();
+    expect(p.body.transaction).toMatchObject({ amount: -300000, entry_id: c4.entry_id });
+    expect(p.body.transaction.provider_change).toMatchObject({ fix_review_item_id: reviewId });
+    const item1 = (await owner.json("GET", `${cbase()}/review/${reviewId}`)).body;
+    expect(item1).toMatchObject({ item_type: "bank_change", item_id: c4.id, amount: 310000 });
+    expect(item1.payload).toMatchObject({ kind: "modified", replacement: { date: "2026-03-09" } });
+
+    const again = await fix(owner, c4.id);
+    expect(again.status).toBe(409);
+    expect(again.body.error.code).toBe("already_pending");
+    expect((await dismiss(owner, c4.id)).status).toBe(409);
+
+    const rej = await owner.json("POST", `${cbase()}/review/${reviewId}/reject`, { note: "Check first" });
+    expect(rej.status).toBe(200);
+    const after = await byPlaid("c4");
+    expect(after.provider_change).toMatchObject({
+      kind: "modified",
+      fix: "replace",
+      fix_review_item_id: null,
+    });
+    expect(after.entry_id).toBe(c4.entry_id);
+
+    // A propose-only token always goes to review, even below the threshold.
+    const p2 = await fix(proposer, c4.id, { rationale: "Bank says 3,100" });
+    expect(p2.status).toBe(200);
+    expect(p2.body.review_item_id).toBeTruthy();
+    const ok = await owner.json("POST", `${cbase()}/review/${p2.body.review_item_id}/approve`, {});
+    expect(ok.status).toBe(200);
+    const done = await byPlaid("c4");
+    expect(done).toMatchObject({ amount: -310000, date: "2026-03-09", provider_change: null });
+    expect(done.entry_id).not.toBe(c4.entry_id);
+    expect((await entry(c4.entry_id)).reversed_by_entry_id).toBeTruthy();
+  });
+
+  test("a removed transaction's reversal reverses the entry and excludes the row", async () => {
+    item.remove("c5");
+    await sync();
+    const c5 = await byPlaid("c5");
+    expect(c5.provider_change).toMatchObject({ kind: "removed", fix: "reverse" });
+    const before = (await counts()).bank_changed;
+    const r = await fix(owner, c5.id);
+    expect(r.status).toBe(200);
+    expect(r.body.review_item_id).toBeNull();
+    expect(r.body.transaction).toMatchObject({ status: "excluded", entry_id: null, provider_change: null });
+    expect((await entry(c5.entry_id)).reversed_by_entry_id).toBeTruthy();
+    expect((await counts()).bank_changed).toBe(before - 1);
+  });
+
+  test("a split entry can't be fixed here: dismiss only, and only by people", async () => {
+    modify("c6", 65, "2026-03-02");
+    await sync();
+    const c6 = await byPlaid("c6");
+    expect(c6.provider_change).toMatchObject({ kind: "modified", fix: null });
+    expect(c6.provider_change.blocked_reason).toContain("Split entries");
+    const r = await fix(owner, c6.id);
+    expect(r.status).toBe(409);
+    expect(r.body.error.code).toBe("not_fixable");
+    expect((await dismiss(proposer, c6.id)).status).toBe(403);
+    const d = await dismiss(owner, c6.id);
+    expect(d.status).toBe(200);
+    expect(d.body).toMatchObject({ provider_change: null, amount: -6000, entry_id: c6.entry_id });
+    const a = (await audits(c6.id)).find((x) => x.action === "bank_txn.provider_change_dismissed");
+    expect(JSON.parse(String(a!.before_json))).toMatchObject({
+      provider_change: { kind: "modified", amount: -6500 },
+    });
+    expect((await dismiss(owner, c6.id)).status).toBe(409);
+  });
+
+  test("a rejected categorization of a removed row excludes it", async () => {
+    const c8 = await byPlaid("c8");
+    const r = await owner.json("POST", `${cbase()}/bank-transactions/${c8.id}/categorize`, {
+      splits: [{ account_id: expense, amount: 260000 }],
+    });
+    const reviewId = r.body.review.review_item_id;
+    expect(reviewId).toBeTruthy();
+    item.remove("c8");
+    await sync();
+    expect((await byPlaid("c8")).provider_change).toMatchObject({
+      kind: "removed",
+      fix: null,
+      blocked_reason: "The entry is not posted yet.",
+    });
+    expect((await owner.json("POST", `${cbase()}/review/${reviewId}/reject`, {})).status).toBe(200);
+    expect(await byPlaid("c8")).toMatchObject({ status: "excluded", entry_id: null, provider_change: null });
+  });
+
+  test("undo of a changed row takes the bank's values and clears the notice", async () => {
+    modify("c7", 75, "2026-03-10");
+    await sync();
+    const c7 = await byPlaid("c7");
+    expect(c7.provider_change).toMatchObject({ kind: "modified" });
+    const u = await owner.json("POST", `${cbase()}/bank-transactions/${c7.id}/undo`, {});
+    expect(u.status).toBe(200);
+    expect(u.body.transaction).toMatchObject({
+      status: "new",
+      amount: -7500,
+      date: "2026-03-10",
+      entry_id: null,
+      provider_change: null,
+    });
   });
 });

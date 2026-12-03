@@ -106,6 +106,13 @@
       "when": 1796223735681,
       "tag": "0014_reserves",
       "breakpoints": true
+    },
+    {
+      "idx": 15,
+      "version": "6",
+      "when": 1796306111490,
+      "tag": "0015_bank_provider_change",
+      "breakpoints": true
     }
   ]
 }

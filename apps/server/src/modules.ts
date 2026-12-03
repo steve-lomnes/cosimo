@@ -25,6 +25,7 @@ import { Mailer } from "./services/mailer.ts";
 import { OAuthService } from "./services/oauth.ts";
 import { createStore } from "./services/storage.ts";
 import "./services/rules.ts";
+import "./services/bank-change-review.ts";
 import "./services/recurring.ts";
 import { registerLedgerJobs } from "./jobs/ledger-jobs.ts";
 import { Scheduler } from "./jobs/scheduler.ts";

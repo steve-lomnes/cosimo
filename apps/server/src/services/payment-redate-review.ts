@@ -8,7 +8,7 @@
 import { decide } from "@cosimo/core";
 import { newId, type OrgTx, org } from "@cosimo/db";
 import type { SourceType } from "@cosimo/shared";
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { conflict, unprocessable } from "../http/errors.ts";
 import type { ActorInfo } from "./actor.ts";
 import { appendAudit } from "./audit.ts";
@@ -16,6 +16,7 @@ import { type DocType, mustGetPayment, paymentView, recomputeDocTx } from "./doc
 import {
   assertReversible,
   getEntry,
+  inCompletedReconciliation,
   policyRules,
   reverseEntryTx,
   settingsRow,
@@ -40,30 +41,6 @@ async function redatableEntry(tx: OrgTx, paymentId: string, toDate: string) {
     );
   if (p.date === toDate) throw unprocessable(`The payment is already dated ${toDate}.`, "same_date");
   return { p, e };
-}
-
-/** Whether any line of this entry was cleared in a completed reconciliation. */
-async function inCompletedReconciliation(tx: OrgTx, entryId: string) {
-  const lineIds = (
-    await tx
-      .select({ id: org.journalLines.id })
-      .from(org.journalLines)
-      .where(eq(org.journalLines.entryId, entryId))
-      .all()
-  ).map((l) => l.id);
-  if (!lineIds.length) return false;
-  const hit = await tx
-    .select({ id: org.reconciliations.id })
-    .from(org.reconciliationItems)
-    .innerJoin(org.reconciliations, eq(org.reconciliations.id, org.reconciliationItems.reconciliationId))
-    .where(
-      and(
-        inArray(org.reconciliationItems.journalLineId, lineIds),
-        eq(org.reconciliations.status, "completed"),
-      ),
-    )
-    .get();
-  return Boolean(hit);
 }
 
 async function assertNoPendingRedate(tx: OrgTx, paymentId: string) {

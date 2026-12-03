@@ -38,6 +38,7 @@ export interface Proposal {
     | "bill_draft"
     | "entry_replacement"
     | "payment_redate"
+    | "bank_change"
     | "import_batch"
     | "recurring_template";
   /** Largest absolute line amount / transaction amount in cents. */

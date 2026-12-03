@@ -224,6 +224,48 @@ jobs:
           for i in $(seq 1 30); do curl -sf http://127.0.0.1:18787/readyz && break; sleep 1; done
           curl -sf http://127.0.0.1:18787/ | grep -q '<div id="root">'
 
+  # The release cross-compiles the Windows binary on Linux; build it the same way and run it on
+  # Windows, which nothing else in CI does (#138).
+  windows-binary-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: $/.github/actions/setup-bun
+      # --os/--cpu '*' installs every platform's optional deps, so the Windows libsql addon is
+      # present for cross-compilation (as in release.yml).
+      - run: bun install --frozen-lockfile --os='*' --cpu='*'
+      - run: bun run build:web
+      - run: bun apps/server/scripts/build-binary.ts --target bun-windows-x64 --outfile dist/cosimo.exe --version 0.0.0-ci
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cosimo-windows-x64
+          path: dist/cosimo.exe
+          retention-days: 1
+
+  windows-binary:
+    needs: windows-binary-build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cosimo-windows-x64
+          path: dist
+      - name: Smoke test the binary
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $v = & ./dist/cosimo.exe --version
+          if ($LASTEXITCODE -ne 0 -or "$v" -ne 'cosimo 0.0.0-ci') { throw "--version printed '$v' (exit $LASTEXITCODE)" }
+          $j = & ./dist/cosimo.exe version --json
+          if ($LASTEXITCODE -ne 0 -or "$j" -notmatch '"version":"0.0.0-ci"') { throw "version --json printed '$j' (exit $LASTEXITCODE)" }
+          & ./dist/cosimo.exe init --questions --json | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "init --questions exited $LASTEXITCODE" }
+          @{ admin_email = 'ci@example.com'; org_name = 'CI'; data_dir = "$env:RUNNER_TEMP\cosimo"; service = $false; port = 18790 } |
+            ConvertTo-Json -Compress | & ./dist/cosimo.exe init --answers - --yes --json
+          if ($LASTEXITCODE -ne 0) { throw "init exited $LASTEXITCODE" }
+
   docker:
     runs-on: ubuntu-latest
     steps:

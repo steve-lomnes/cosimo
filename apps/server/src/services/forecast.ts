@@ -47,8 +47,15 @@ import { appendAudit } from "./audit.ts";
 import { listBankAccounts, mustGetBankAccount } from "./banking.ts";
 import { mustGetContact } from "./contacts.ts";
 import { openBalance } from "./documents.ts";
-import { accountMap, balances, type SubmitResult, submitEntryTx, systemAccountId } from "./ledger.ts";
-import { bodyOf, scheduleOf, templateTotal } from "./recurring.ts";
+import {
+  accountMap,
+  balances,
+  type SubmitResult,
+  settingsRow,
+  submitEntryTx,
+  systemAccountId,
+} from "./ledger.ts";
+import { bodyOf, scheduleOf, templateDueDate, templateTotal } from "./recurring.ts";
 import {
   type PaymentView,
   pendingTrueUp,
@@ -1301,13 +1308,23 @@ async function activeTemplates(db: Reader) {
 
 async function templateFlows(c: Ctx): Promise<Flow[]> {
   const flows: Flow[] = [];
-  for (const t of await activeTemplates(c.db)) {
+  const templates = await activeTemplates(c.db);
+  if (!templates.length) return flows;
+  // An invoice without `due_days` or terms uses its customer's default terms, then the org's.
+  const orgTerms = (await settingsRow(c.db)).defaultTerms;
+  const customerTerms = new Map(
+    (
+      await c.db.select({ id: org.contacts.id, terms: org.contacts.defaultTerms }).from(org.contacts).all()
+    ).map((r) => [r.id, r.terms]),
+  );
+  for (const t of templates) {
     const body = bodyOf(t);
+    const fallbackTerms = (t.contactId && customerTerms.get(t.contactId)) || orgTerms;
     const s = scheduleOf(t);
-    // A bill or invoice runs on the occurrence date and is due `due_days` later, and the cash moves
+    // A bill or invoice runs on the occurrence date and is due as `templateDueDate` says, and the cash moves
     // the matching lag after that; an entry moves cash that day.
     let amount: number;
-    let dueDays: number | null = null;
+    let hasDue = false;
     let lag = 0;
     if (t.kind === "entry") {
       amount = body.lines.reduce(
@@ -1317,14 +1334,14 @@ async function templateFlows(c: Ctx): Promise<Flow[]> {
     } else {
       const total = templateTotal(t.kind, body);
       amount = t.kind === "invoice" ? total : -total;
-      dueDays = body.due_days ?? 0;
+      hasDue = true;
       lag = t.kind === "invoice" ? c.assumptions.collection_lag_days : c.assumptions.bill_lag_days;
     }
     if (amount === 0) continue;
     for (let n = t.nextIndex, k = 0; k < MAX_TEMPLATE_OCCURRENCES; n++, k++) {
       const d = occurrence(s as Schedule, n);
       if (!d) break;
-      const due = dueDays == null ? null : addDays(d, dueDays);
+      const due = hasDue ? templateDueDate(t.kind, body, d, d, fallbackTerms) : null;
       const date = addDays(due ?? d, lag);
       if (d > c.end && date > c.end) break;
       flows.push({

@@ -39,6 +39,7 @@ import {
   finalizeInvoiceTx,
   lineAmount,
   markInvoiceSentTx,
+  resolveTerms,
 } from "./documents.ts";
 import { emailInvoice } from "./invoice-delivery.ts";
 import {
@@ -110,6 +111,30 @@ export function scheduleOf(t: TemplateRow): Schedule {
 
 export function bodyOf(t: TemplateRow): TemplateBody {
   return JSON.parse(t.templateJson) as TemplateBody;
+}
+
+/**
+ * The due date an occurrence of a bill or invoice template gets when it runs: the one place the run
+ * and the cash forecast agree on it. `issueDate` is when the document is dated, `scheduledDate` is
+ * the occurrence the period text renders against, and `fallbackTerms` is what an invoice without
+ * `due_days` or terms uses (the customer's default terms, then the org's). Entries have no due date.
+ */
+export function templateDueDate(
+  kind: TemplateRow["kind"],
+  body: TemplateBody,
+  issueDate: string,
+  scheduledDate: string,
+  fallbackTerms: string,
+): string | null {
+  if (kind === "entry") return null;
+  if (body.due_days != null) return addDays(issueDate, body.due_days);
+  if (kind === "bill") return addDays(issueDate, 30);
+  try {
+    const terms = body.terms ? renderPeriodText(body.terms, scheduledDate) : null;
+    return resolveTerms({ issue: issueDate, terms, due: null, fallback: fallbackTerms }).due;
+  } catch {
+    return addDays(issueDate, 30);
+  }
 }
 
 export function inputOf(t: TemplateRow): TemplateInput {
@@ -684,7 +709,7 @@ export async function runOccurrenceTx(
   const posts = t.runMode !== "draft";
   let docId: string;
   if (t.kind === "invoice") {
-    const due = body.due_days != null ? addDays(issueDate, body.due_days) : null;
+    const due = body.due_days != null ? templateDueDate(t.kind, body, issueDate, date, "") : null;
     const terms = r(body.terms) ?? null;
     // The due date wins over terms that disagree with it (templates saved before terms were checked).
     const keepTerms = due ? termsAgree(issueDate, terms, due) : parseTerms(terms) !== "on_due_date";
@@ -713,7 +738,7 @@ export async function runOccurrenceTx(
         vendor_id: t.contactId!,
         bill_number: r(body.bill_number) ?? null,
         issue_date: issueDate,
-        due_date: addDays(issueDate, body.due_days ?? 30),
+        due_date: templateDueDate(t.kind, body, issueDate, date, "")!,
         memo: r(body.memo) ?? null,
         lines: body.lines.map((l) => ({ ...l, description: r(l.description) ?? "Item" })),
         draft: !posts,

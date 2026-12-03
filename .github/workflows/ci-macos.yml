@@ -1,0 +1,32 @@
+# Apple Silicon macOS legs, split from ci.yml because macOS arm64 runners are often unavailable for
+# 10+ minutes and GitHub cancels a job that never gets one after about 15 (#135). Release waits only
+# on the workflow named "CI", and merges wait on these checks only when a change touches the chain
+# format (see docs/chain-format.md, "Test vectors"). The weekly run keeps a divergence from going
+# unnoticed: a red run of this workflow on main needs a look.
+name: CI (macOS)
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: "0 6 * * 1" # Mondays 06:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-macos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  chain-hash:
+    # Same name as before the split, so the check keeps matching.
+    name: canonical hash (macos-latest)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: $/.github/actions/setup-bun
+      - run: bun install --frozen-lockfile
+      - run: bun test packages/core/src/chain.vectors.test.ts packages/core/src/canonical.test.ts

@@ -66,7 +66,7 @@ Every approved plan ships through an issue and a PR, so the work is documented o
    - anything left unverified;
    - `Closes #N`.
 7. **Record the review.** GitHub doesn't let a PR's author approve it, and `gh` runs as the repo owner, so `gh pr review --approve` fails with `Can not approve your own pull request` (confirmed on PR #3). Record the review with `gh pr review <PR> --comment --body "<review summary>"`: what you checked, what you fixed, and the check results.
-8. **Merge.** First run `gh pr checks <PR>` and read every line that isn't `pass`. Merge only if nothing fails, or if each failure also fails on `main` and has an issue named in the PR. Then run `gh pr merge <PR> --rebase`. Rebase keeps `main` linear and preserves the commit messages. Don't pass `--delete-branch`: the worktree still has the branch checked out, so the local delete fails, and then `gh` skips the remote delete too (#4). After merging, watch the Release run it triggers.
+8. **Merge.** First run `gh pr checks <PR>` and read every line that isn't `pass`. Merge only if nothing fails, or if each failure also fails on `main` and has an issue named in the PR. Checks from the `CI (macOS)` workflow (names containing `macos-latest`) don't block unless the PR touches the chain format (see "Test vectors" in `docs/chain-format.md`); don't wait for them otherwise. Then run `gh pr merge <PR> --rebase`. Rebase keeps `main` linear and preserves the commit messages. Don't pass `--delete-branch`: the worktree still has the branch checked out, so the local delete fails, and then `gh` skips the remote delete too (#4). After merging, watch the Release run it triggers.
 9. **Clean up**, from the main checkout, in this order:
    ```sh
    git worktree remove ../cosimo-worktrees/<N>-<slug>

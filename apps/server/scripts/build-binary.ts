@@ -97,7 +97,7 @@ if (commit) define.__COSIMO_COMMIT__ = JSON.stringify(commit);
 
 try {
   const result = await Bun.build({
-    entrypoints: [join(here, "..", "src", "cli", "main.ts")],
+    entrypoints: [join(here, "..", "src", "cli", "entry.ts")],
     compile: { target: target as never, outfile },
     minify: true,
     sourcemap: "none",

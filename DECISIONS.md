@@ -554,3 +554,24 @@ Choices made during the build. SPEC.md is the source of truth for requirements; 
   Owner on the balance sheet. Each reserve part paid is its own `reserve_payment` entry (so
   rejecting it removes the payment, as before); the reimbursement shares the draw's entry (Dr Due
   to Owner, Dr Owner Draw, Cr bank) and is capped at the account's balance.
+- **A reserve is paid from the business or from personal accounts** (#142): many owners draw
+  everything and pay estimated tax personally, so excluding installments in a scenario wasn't
+  enough (Safe to draw still held the amount back) and no draw said how much to keep. `paid_from`
+  is one setting per reserve. Paid personally, installments stay in the forecast as off-balance
+  rows (they don't move the balance, the low point, or Safe to draw), `reservesNotInWindow` counts
+  only business parts, and Safe to draw shows the tax share beside the total. Personal requires
+  track mode: book mode records a liability held in the business (422 `personal_needs_track`).
+- **A draw's tax share catches up, and set-asides are recorded** (#142): a draw keeps everything
+  owed to date that isn't covered, up to its amount, so later draws keep only what accrued since.
+  Cosimo records what each draw kept (`reserve_set_asides`, linked to the owner-draw entry and
+  removed if it is rejected), since otherwise it couldn't tell what earlier draws covered. Covered
+  is `max(set aside, paid)`, not the sum: a personal payment is assumed to come out of money already
+  set aside. The draw entry stays the whole Owner Draw, since the cash leaves the business either way.
+- **Reserve estimates follow the scenario, for every tax year** (#142): the pace extension (the
+  target so far scaled to a full year) gave 0 for a year without actuals and ignored planned income
+  and expense, and only two tax years had installments, so a December forecast showed none of the
+  next year's. Projected net income is now actual net income to date plus each flow's net income
+  effect (`pnl`, on the books' basis) from the scenario's flows after overrides; there is no separate
+  manual estimate. A planned item without an account counts as income or expense by its direction,
+  and the Reserves page lists the items it assumed this for. The forecast gathers flows to the end
+  of the last tax year due in the window (at most a year past it) so the year can be projected.

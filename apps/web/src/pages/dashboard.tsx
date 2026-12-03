@@ -99,7 +99,11 @@ function DashboardBody({ d, orgId }: { d: Dashboard; orgId: string }) {
           <Tile
             label="Safe to draw (13 weeks)"
             value={money(forecast.data.draw_capacity.amount, cur)}
-            detail={`Low point ${money(forecast.data.low_point.balance, cur)}`}
+            detail={
+              forecast.data.draw_capacity.tax_share > 0
+                ? `Keep ${money(forecast.data.draw_capacity.tax_share, cur)} of it for taxes`
+                : `Low point ${money(forecast.data.low_point.balance, cur)}`
+            }
             attention={false}
             link={
               <Link to="/o/$orgId/forecast" params={{ orgId }} className={tileLink}>

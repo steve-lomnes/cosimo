@@ -35,11 +35,13 @@ import {
   type Reserve,
   type ReserveDueDate,
   type ReservePayment,
+  type ReserveSetAside,
   type ReserveView,
   shortDate,
   US_QUARTERLY,
   useInvalidateReserves,
   useReservePayments,
+  useReserveSetAsides,
   useReserves,
   useReserveView,
 } from "../lib/reserves";
@@ -70,6 +72,7 @@ type Dialog =
   | null
   | { kind: "form"; reserve?: Reserve }
   | { kind: "payment"; view: ReserveView }
+  | { kind: "set_aside"; view: ReserveView }
   | { kind: "true_up"; view: ReserveView };
 
 export function ReservesPage() {
@@ -82,7 +85,7 @@ export function ReservesPage() {
     <>
       <PageHeader
         title="Cash forecast"
-        subtitle="Reserves set money aside as a rate of net income each tax year, such as tax on the owner's share of profit. You choose the rates and due dates; Cosimo doesn't compute tax."
+        subtitle="Reserves set money aside as a rate of net income each tax year, such as tax on the owner's share of profit. You choose the rates and due dates; Cosimo doesn't compute tax. Estimates for the rest of the year follow the baseline scenario: net income to date plus the income and expense it plans."
         actions={canWrite && <Button onClick={() => setDialog({ kind: "form" })}>New reserve</Button>}
       />
       <ForecastTabs value="reserves" />
@@ -103,6 +106,7 @@ export function ReservesPage() {
               canWrite={canWrite}
               onEdit={() => setDialog({ kind: "form", reserve: r })}
               onPay={(view) => setDialog({ kind: "payment", view })}
+              onSetAside={(view) => setDialog({ kind: "set_aside", view })}
               onTrueUp={(view) => setDialog({ kind: "true_up", view })}
             />
           ))}
@@ -110,6 +114,7 @@ export function ReservesPage() {
       )}
       {dialog?.kind === "form" && <ReserveForm reserve={dialog.reserve} onClose={close} />}
       {dialog?.kind === "payment" && <PaymentDialog view={dialog.view} onClose={close} />}
+      {dialog?.kind === "set_aside" && <SetAsideDialog view={dialog.view} onClose={close} />}
       {dialog?.kind === "true_up" && <TrueUpDialog view={dialog.view} onClose={close} />}
     </>
   );
@@ -122,12 +127,14 @@ function ReserveCard({
   canWrite,
   onEdit,
   onPay,
+  onSetAside,
   onTrueUp,
 }: {
   reserve: Reserve;
   canWrite: boolean;
   onEdit: () => void;
   onPay: (v: ReserveView) => void;
+  onSetAside: (v: ReserveView) => void;
   onTrueUp: (v: ReserveView) => void;
 }) {
   const orgId = useOrgId();
@@ -135,6 +142,7 @@ function ReserveCard({
   const view = useReserveView(orgId, reserve.id, year);
   const v = view.data;
   const book = reserve.mode === "book";
+  const personal = reserve.paid_from === "personal";
   // The tax year today falls in, then the two before it.
   const [ty, tm] = todayIso().split("-").map(Number);
   const current = tm! >= reserve.tax_year_start_month ? ty! : ty! - 1;
@@ -145,6 +153,7 @@ function ReserveCard({
         <span className="flex flex-wrap items-center gap-2">
           {reserve.name}
           <Badge tone={book ? "blue" : "zinc"}>{book ? "Booked" : "Tracked"}</Badge>
+          {personal && <Badge tone="amber">Paid personally</Badge>}
         </span>
       }
     >
@@ -158,6 +167,11 @@ function ReserveCard({
               <Button size="sm" variant="secondary" onClick={() => onPay(v)}>
                 Record payment
               </Button>
+              {personal && (
+                <Button size="sm" variant="secondary" onClick={() => onSetAside(v)}>
+                  Record set-aside
+                </Button>
+              )}
               {book && (
                 <Button
                   size="sm"
@@ -207,8 +221,34 @@ function ReserveCard({
               . Booked amounts include it.
             </Alert>
           )}
+          {personal && (
+            <p className="text-xs text-zinc-500">
+              You pay this from personal accounts, out of draws: its due dates show in the forecast without
+              lowering the balance, and Safe to draw says how much of a draw to keep for it. Uncovered is the
+              target less the larger of what draws set aside and what you paid.
+            </p>
+          )}
+          {v.assumed_unassigned_items.length > 0 && (
+            <Alert kind="info">
+              The estimate counts{" "}
+              {v.assumed_unassigned_items.map((it, i) => (
+                <span key={it.id}>
+                  {i > 0 && ", "}
+                  <strong>{it.name}</strong>
+                </span>
+              ))}{" "}
+              as income (money in) or expense (money out):{" "}
+              {v.assumed_unassigned_items.length === 1 ? "it has" : "they have"} no account. Give{" "}
+              {v.assumed_unassigned_items.length === 1 ? "it" : "them"} one in the{" "}
+              <Link to="/o/$orgId/forecast" params={{ orgId }} search={{} as never} className="underline">
+                forecast
+              </Link>{" "}
+              if that's wrong.
+            </Alert>
+          )}
           <PartsTable v={v} />
           <PaymentsList reserveId={reserve.id} taxYear={v.tax_year} canWrite={canWrite} />
+          {personal && <SetAsidesList reserveId={reserve.id} taxYear={v.tax_year} canWrite={canWrite} />}
         </div>
       )}
     </Card>
@@ -230,22 +270,31 @@ function NextDue({ next }: { next: { date: string; amount: number } | null }) {
 /** Per-part figures: a table from the small breakpoint up, stacked rows on a phone. */
 function PartsTable({ v }: { v: ReserveView }) {
   const book = v.reserve.mode === "book";
+  const personal = v.reserve.paid_from === "personal";
   const rows = [
     ...v.parts.map((p) => ({ key: p.part_id, label: `${p.label} (${bpToPercent(p.rate_bp)}%)`, s: p })),
     ...(v.parts.length > 1 ? [{ key: "total", label: "Total", s: v.totals }] : []),
   ];
-  const cols: { label: string; get: (s: ReserveView["totals"]) => number | null }[] = [
-    { label: "Target", get: (s) => s.target },
-    { label: "Paid", get: (s) => s.paid },
-    { label: "Remaining", get: (s) => s.remaining },
-    ...(book
-      ? [
-          { label: "Booked", get: (s: ReserveView["totals"]) => s.booked },
-          { label: "Held", get: (s: ReserveView["totals"]) => s.held },
-          { label: "True-up due", get: (s: ReserveView["totals"]) => s.true_up_due },
-        ]
-      : []),
-  ];
+  type Col = { label: string; get: (s: ReserveView["totals"]) => number | null };
+  const cols: Col[] = personal
+    ? [
+        { label: "Target", get: (s) => s.target },
+        { label: "Set aside", get: (s) => s.set_aside },
+        { label: "Paid", get: (s) => s.paid },
+        { label: "Uncovered", get: (s) => s.uncovered },
+      ]
+    : [
+        { label: "Target", get: (s) => s.target },
+        { label: "Paid", get: (s) => s.paid },
+        { label: "Remaining", get: (s) => s.remaining },
+        ...(book
+          ? [
+              { label: "Booked", get: (s: ReserveView["totals"]) => s.booked },
+              { label: "Held", get: (s: ReserveView["totals"]) => s.held },
+              { label: "True-up due", get: (s: ReserveView["totals"]) => s.true_up_due },
+            ]
+          : []),
+      ];
   return (
     <>
       <ul className="divide-y divide-zinc-100 sm:hidden dark:divide-zinc-800" aria-label="Parts">
@@ -425,6 +474,114 @@ function PaymentsList({
   );
 }
 
+/** What draws kept for a reserve paid personally: with a draw (its entry) or recorded by hand. */
+function SetAsidesList({
+  reserveId,
+  taxYear,
+  canWrite,
+}: {
+  reserveId: string;
+  taxYear: number;
+  canWrite: boolean;
+}) {
+  const orgId = useOrgId();
+  const [open, setOpen] = useState(false);
+  const rows = useReserveSetAsides(orgId, open ? reserveId : "", taxYear);
+  const invalidate = useInvalidateReserves(orgId);
+  const del = useMutation({
+    mutationFn: (x: ReserveSetAside) =>
+      unwrap(
+        api.DELETE("/api/v1/orgs/{orgId}/reserve-set-asides/{id}", { params: { path: { orgId, id: x.id } } }),
+      ),
+    onSuccess: invalidate,
+  });
+  return (
+    <div>
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={() => setOpen((x) => !x)}
+        className="flex items-center gap-1.5 text-sm font-medium touch:min-h-11"
+      >
+        <span aria-hidden className="w-3 text-zinc-400">
+          {open ? "▾" : "▸"}
+        </span>
+        Set aside for {taxYear}
+      </button>
+      {open && (
+        <div className="mt-2">
+          <ErrorText error={rows.error ?? del.error} />
+          {rows.isLoading ? (
+            <Loading />
+          ) : !rows.data?.length ? (
+            <p className="text-sm text-zinc-500">Nothing set aside for {taxYear}.</p>
+          ) : (
+            <Table>
+              <thead>
+                <tr>
+                  <th className={th}>Date</th>
+                  <th className={th}>Part</th>
+                  <th className={cx(th, "text-right")}>Amount</th>
+                  {canWrite && <th className={th}>{""}</th>}
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800">
+                {rows.data.map((x) => (
+                  <tr key={x.id}>
+                    <td className={cx(td, "whitespace-nowrap")}>
+                      <span className="sm:hidden">{shortDate(x.date)}</span>
+                      <span className="hidden sm:inline">{fmtDate(x.date)}</span>
+                    </td>
+                    <td className={td}>
+                      <div>{x.part_label}</div>
+                      <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-xs text-zinc-500">
+                        {x.entry_id ? (
+                          <Link
+                            to="/o/$orgId/accounting/entries/$entryId"
+                            params={{ orgId, entryId: x.entry_id }}
+                          >
+                            <Badge tone={ENTRY_TONE[x.entry_status ?? ""] ?? "zinc"}>
+                              Owner draw{x.entry_status === "pending_review" ? ", waiting in review" : ""}
+                            </Badge>
+                          </Link>
+                        ) : (
+                          <Badge>Recorded by hand</Badge>
+                        )}
+                        {x.note && <span>{x.note}</span>}
+                      </div>
+                    </td>
+                    <td className={cx(td, "text-right")}>
+                      <Amount cents={x.amount} />
+                    </td>
+                    {canWrite && (
+                      <td className={cx(td, "text-right")}>
+                        {x.can_delete && (
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            aria-label={`Delete the ${money(x.amount)} set-aside of ${x.date}`}
+                            loading={del.isPending && del.variables?.id === x.id}
+                            onClick={() => del.mutate(x)}
+                          >
+                            Delete
+                          </Button>
+                        )}
+                      </td>
+                    )}
+                  </tr>
+                ))}
+              </tbody>
+            </Table>
+          )}
+          <p className="mt-2 text-xs text-zinc-500">
+            A set-aside from an owner draw goes away if the draw is rejected in review.
+          </p>
+        </div>
+      )}
+    </div>
+  );
+}
+
 // ----------------------------------------------------------------------------- dialogs
 
 function PaymentDialog({ view, onClose }: { view: ReserveView; onClose: () => void }) {
@@ -540,7 +697,9 @@ function PaymentDialog({ view, onClose }: { view: ReserveView; onClose: () => vo
                     : "Proposes an entry: debit the charge account (Owner Draw unless set), credit this bank account."
                   : view.reserve.mode === "book"
                     ? "Paid personally out of a draw already taken: proposes debit the part's liability account, credit the charge account, so the liability clears and the draw isn't counted twice."
-                    : "Paid personally (for example after a draw): only the record, no entry."
+                    : view.reserve.paid_from === "personal"
+                      ? "Paid from your personal accounts out of what draws set aside: only the record, no entry. It counts against the set-aside."
+                      : "Paid personally (for example after a draw): only the record, no entry."
               }
             >
               {(id) => (
@@ -559,6 +718,96 @@ function PaymentDialog({ view, onClose }: { view: ReserveView; onClose: () => vo
             </Field>
           </>
         )}
+      </div>
+    </Modal>
+  );
+}
+
+/** A set-aside recorded by hand: money kept from a draw taken outside Cosimo. */
+function SetAsideDialog({ view, onClose }: { view: ReserveView; onClose: () => void }) {
+  const orgId = useOrgId();
+  const invalidate = useInvalidateReserves(orgId);
+  const [partId, setPartId] = useState(view.parts[0]?.part_id ?? "");
+  const [taxYear, setTaxYear] = useState(String(view.tax_year));
+  const [date, setDate] = useState(todayIso());
+  const part = view.parts.find((p) => p.part_id === partId);
+  const [amount, setAmount] = useState(centsToDecimal(Math.max(0, part?.uncovered ?? 0)));
+  const [note, setNote] = useState("");
+  const cents = tryParseCents(amount);
+  const year = Number(taxYear);
+  const save = useMutation({
+    mutationFn: () =>
+      unwrap(
+        api.POST("/api/v1/orgs/{orgId}/reserves/{id}/set-asides", {
+          params: { path: { orgId, id: view.reserve.id } },
+          body: { part_id: partId, tax_year: year, date, amount: cents!, note: note.trim() || null },
+        }),
+      ),
+    onSuccess: async () => {
+      await invalidate();
+      onClose();
+    },
+  });
+  return (
+    <Modal
+      open
+      onClose={onClose}
+      title={`Record a set-aside: ${view.reserve.name}`}
+      footer={
+        <>
+          <Button variant="secondary" onClick={onClose}>
+            Cancel
+          </Button>
+          <Button
+            loading={save.isPending}
+            disabled={!cents || cents <= 0 || !partId || !Number.isInteger(year)}
+            onClick={() => save.mutate()}
+          >
+            Record set-aside
+          </Button>
+        </>
+      }
+    >
+      <div className="space-y-3">
+        <ErrorText error={save.error} />
+        <p className="text-sm text-zinc-600 dark:text-zinc-400">
+          For a draw you took outside Cosimo: how much of it you kept for this reserve. A draw proposed in
+          Cosimo records its set-aside itself.
+        </p>
+        <div className="grid gap-3 sm:grid-cols-2">
+          <Field label="Part">
+            {(id) => (
+              <Select id={id} value={partId} onChange={(e) => setPartId(e.target.value)}>
+                {view.parts.map((p) => (
+                  <option key={p.part_id} value={p.part_id}>
+                    {p.label}
+                  </option>
+                ))}
+              </Select>
+            )}
+          </Field>
+          <Field label="For tax year">
+            {(id) => (
+              <Input
+                id={id}
+                inputMode="numeric"
+                value={taxYear}
+                onChange={(e) => setTaxYear(e.target.value)}
+              />
+            )}
+          </Field>
+          <Field label="Date">
+            {(id) => <Input id={id} type="date" value={date} onChange={(e) => setDate(e.target.value)} />}
+          </Field>
+          <Field label="Amount" error={amount && cents == null ? "Enter an amount." : null}>
+            {(id) => (
+              <Input id={id} inputMode="decimal" value={amount} onChange={(e) => setAmount(e.target.value)} />
+            )}
+          </Field>
+        </div>
+        <Field label="Note" hint="Optional">
+          {(id) => <Input id={id} value={note} onChange={(e) => setNote(e.target.value)} />}
+        </Field>
       </div>
     </Modal>
   );
@@ -638,6 +887,7 @@ function ReserveForm({ reserve, onClose }: { reserve?: Reserve; onClose: () => v
   const accounts = useAccounts(orgId);
   const [name, setName] = useState(reserve?.name ?? "");
   const [mode, setMode] = useState<Reserve["mode"]>(reserve?.mode ?? "track");
+  const [paidFrom, setPaidFrom] = useState<Reserve["paid_from"]>(reserve?.paid_from ?? "business");
   const [startMonth, setStartMonth] = useState(reserve?.tax_year_start_month ?? 1);
   const [schedule, setSchedule] = useState<Reserve["true_up_schedule"]>(
     reserve?.true_up_schedule ?? "manual",
@@ -669,6 +919,7 @@ function ReserveForm({ reserve, onClose }: { reserve?: Reserve; onClose: () => v
       const body = {
         name: name.trim(),
         mode,
+        paid_from: paidFrom,
         tax_year_start_month: startMonth,
         true_up_schedule: book ? schedule : ("manual" as const),
         charge_account_id: charge || null,
@@ -767,17 +1018,44 @@ function ReserveForm({ reserve, onClose }: { reserve?: Reserve; onClose: () => v
             )}
           </Field>
           <Field
+            label="Paid from"
+            hint={
+              paidFrom === "personal"
+                ? "You pay it from personal accounts, out of draws. Its due dates show in the forecast without lowering the balance, and Safe to draw says how much of each draw to keep for it."
+                : "The business pays it. Its due dates are outflows in the forecast, and Safe to draw leaves out what it owes."
+            }
+          >
+            {(id) => (
+              <Select
+                id={id}
+                value={paidFrom}
+                onChange={(e) => {
+                  const v = e.target.value as Reserve["paid_from"];
+                  setPaidFrom(v);
+                  if (v === "personal") setMode("track");
+                }}
+              >
+                <option value="business">The business account</option>
+                <option value="personal">My personal accounts, out of draws</option>
+              </Select>
+            )}
+          </Field>
+          <Field
             label="Mode"
             hint={
-              book
-                ? "Book: true-up entries book the target as a liability (a declared distribution payable). Use a separate liability account for each part, such as “Tax Distributions Payable”, not Due to Owner."
-                : "Track: Cosimo reports the target, what's paid, and what's left. Nothing is booked until you record a payment."
+              paidFrom === "personal"
+                ? "Track only: book mode holds the money as a business liability, and you pay this personally."
+                : book
+                  ? "Book: true-up entries book the target as a liability (a declared distribution payable). Use a separate liability account for each part, such as “Tax Distributions Payable”, not Due to Owner."
+                  : "Track: Cosimo reports the target, what's paid, and what's left. Nothing is booked until you record a payment."
             }
           >
             {(id) => (
               <Select id={id} value={mode} onChange={(e) => setMode(e.target.value as Reserve["mode"])}>
                 <option value="track">Track</option>
-                <option value="book">Book</option>
+                <option value="book" disabled={paidFrom === "personal"}>
+                  Book
+                </option>
               </Select>
             )}
           </Field>

@@ -80,6 +80,26 @@ describe("applyOverrides", () => {
     expect(out).toMatchObject({ date: "2026-12-08", due_date: "2026-11-30" });
   });
 
+  test("a shift moves the net income date by the same days; an exclude drops it", () => {
+    const flows = [
+      flow("a", "2026-12-20", 100, {
+        target: { type: "forecast_item", id: "a" },
+        pnl: { date: "2026-12-01", amount: 100 },
+      }),
+      flow("b", "2026-12-20", 100, {
+        target: { type: "forecast_item", id: "b" },
+        pnl: { date: "2026-12-20", amount: 100 },
+      }),
+    ];
+    const out = applyOverrides(flows, [
+      { target_type: "forecast_item", target_id: "a", action: "shift", shift_days: 31 },
+      { target_type: "forecast_item", target_id: "b", action: "exclude" },
+    ]);
+    expect(out).toEqual([
+      expect.objectContaining({ id: "a", date: "2027-01-20", pnl: { date: "2027-01-01", amount: 100 } }),
+    ]);
+  });
+
   test("a dated override matches only that date", () => {
     const flows = [
       flow("p1", "2027-01-15", -100, { target: { type: "reserve_part", id: "p", date: "2027-01-15" } }),
@@ -126,6 +146,27 @@ describe("buildForecast", () => {
     expect(r.draw_capacity.binding.map((f) => f.id)).toEqual(["rent", "small"]);
     expect(r.buckets.map((b) => b.ending)).toEqual([1000, 50, 2040]);
     expect(r.buckets[1]).toMatchObject({ inflow: 0, outflow: 950, net: -950 });
+  });
+
+  test("an off-balance flow is listed but moves nothing, even as the day's last flow", () => {
+    const r = buildForecast({
+      ...base,
+      openingCash: 1000,
+      flows: [
+        flow("out", "2026-11-17", -600),
+        flow("z-personal", "2026-11-17", -5000, {
+          source: "reserve",
+          firmness: "reserve",
+          off_balance: true,
+        }),
+      ],
+      assumptions: noBuffer,
+    });
+    expect(r.buckets[1]).toMatchObject({ inflow: 0, outflow: 600, net: -600, ending: 400 });
+    expect(r.buckets[1]!.flows.map((f) => f.id)).toEqual(["out", "z-personal"]);
+    expect(r.low_point).toEqual({ balance: 400, date: "2026-11-17" });
+    expect(r.draw_capacity.binding.map((f) => f.id)).toEqual(["out"]);
+    expect(r.drivers.map((f) => f.id)).toEqual(["z-personal", "out"]);
   });
 
   test("two flows on one day count once, at the end of the day", () => {

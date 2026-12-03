@@ -7,6 +7,8 @@ export type ReservePart = components["schemas"]["ReservePart"];
 export type ReserveDueDate = components["schemas"]["ReserveDueDate"];
 export type ReserveView = components["schemas"]["ReserveView"];
 export type ReservePayment = components["schemas"]["ReservePayment"];
+export type ReserveSetAside = components["schemas"]["ReserveSetAside"];
+export type DrawTaxShare = components["schemas"]["DrawTaxShare"];
 
 export function useReserves(orgId: string) {
   return useQuery({
@@ -55,6 +57,49 @@ export function useReservePayments(orgId: string, id: string, taxYear?: number) 
         }),
       ).then((r) => r.data),
     enabled: Boolean(orgId && id),
+  });
+}
+
+export function useReserveSetAsides(orgId: string, id: string, taxYear?: number) {
+  return useQuery({
+    queryKey: ["reserves", orgId, "set-asides", id, taxYear ?? ""],
+    queryFn: () =>
+      unwrap(
+        api.GET("/api/v1/orgs/{orgId}/reserves/{id}/set-asides", {
+          params: { path: { orgId, id }, query: taxYear ? { tax_year: taxYear } : {} },
+        }),
+      ).then((r) => r.data),
+    enabled: Boolean(orgId && id),
+  });
+}
+
+/**
+ * What a draw on `date` should keep for reserves paid personally, per part and tax year, in the
+ * order a draw fills them (uncapped; see `fillTaxShare`).
+ */
+export function useDrawTaxShare(orgId: string, date: string, scenarioId: string | undefined, enabled = true) {
+  return useQuery({
+    queryKey: ["reserves", orgId, "tax-share", date, scenarioId ?? ""],
+    queryFn: () =>
+      unwrap(
+        api.GET("/api/v1/orgs/{orgId}/forecast/tax-share", {
+          params: {
+            path: { orgId },
+            query: { date, ...(scenarioId && scenarioId !== "baseline" ? { scenario_id: scenarioId } : {}) },
+          },
+        }),
+      ),
+    enabled: Boolean(orgId && date && enabled),
+  });
+}
+
+/** A draw's share of each item, filling `amount` in the server's order (earliest due date first). */
+export function fillTaxShare(items: DrawTaxShare["items"], amount: number) {
+  let left = Math.max(0, amount);
+  return items.map((it) => {
+    const take = Math.min(left, it.uncovered);
+    left -= take;
+    return { ...it, amount: take };
   });
 }
 

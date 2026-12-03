@@ -18,6 +18,7 @@ import {
   deleteLinkTx,
   deleteOverrideTx,
   deleteWindowTx,
+  drawTaxShare,
   duplicateScenarioTx,
   forecast,
   itemView,
@@ -53,7 +54,7 @@ import {
   z,
 } from "../openapi.ts";
 import { SubmitResultSchema, submitView } from "./ledger.ts";
-import { ReservePaymentSchema, trueUpView } from "./reserves.ts";
+import { ReservePaymentSchema, ReserveSetAsideSchema, trueUpView } from "./reserves.ts";
 
 const tags = ["Forecast"];
 
@@ -207,6 +208,14 @@ const FlowSchema = z
       .int()
       .optional()
       .openapi({ description: "Reserve installments: the tax year it belongs to" }),
+    off_balance: z.boolean().optional().openapi({
+      description:
+        "Listed but not counted: it doesn't move the balance, the totals, the low point, or draw capacity. Installments of a reserve paid personally",
+    }),
+    pnl: z.object({ date: z.string(), amount: Cents }).optional().openapi({
+      description:
+        "The flow's effect on net income (positive raises it) and the date it counts on, on the books' basis; reserves project their installments from these",
+    }),
   })
   .openapi("ForecastFlow");
 
@@ -257,12 +266,19 @@ const CapacitySchema = z.object({
   amount: Cents.openapi({
     description: "max(0, low point balance - cash buffer - reserves not in the window)",
   }),
+  tax_share: Cents.openapi({
+    description:
+      "Of `amount`, what to keep for taxes: what reserves paid personally owe to date and no set-aside or payment covers, at most `amount`",
+  }),
   breakdown: z.object({
     low_point: Cents,
     buffer: Cents,
     reserves_not_in_window: Cents.openapi({
       description:
-        "What reserves owe now (target less paid, per part) that no reserve outflow in the window pays",
+        "What business reserves owe now (target less paid, per part) that no reserve outflow in the window pays",
+    }),
+    personal_reserves_uncovered: Cents.openapi({
+      description: "What reserves paid personally owe to date, less what is set aside or paid (uncapped)",
     }),
   }),
   binding: z
@@ -270,6 +286,16 @@ const CapacitySchema = z.object({
     .openapi({ description: "The largest outflows dated on or before the low point" }),
 });
 const LowPointSchema = z.object({ balance: Cents, date: z.string() });
+
+const TaxShareLine = z.object({
+  reserve_id: z.string(),
+  reserve_name: z.string(),
+  part_id: z.string(),
+  part_label: z.string(),
+  tax_year: z.number().int(),
+  next_due: z.string(),
+  uncovered: Cents,
+});
 
 const ForecastSchema = z
   .object({
@@ -297,6 +323,10 @@ const ForecastSchema = z
     drivers: z.array(FlowSchema),
     attention: z.array(AttentionSchema),
     suggestions: z.array(SuggestionSchema),
+    tax_share_items: z.array(TaxShareLine.extend({ position: z.number().int() })).openapi({
+      description:
+        "Reserve parts paid personally with something uncovered today, per tax year: what `draw_capacity.tax_share` is made of",
+    }),
   })
   .openapi("CashForecast");
 
@@ -783,12 +813,46 @@ export function forecastRoutes() {
 
   r.openapi(
     createRoute({
+      method: "get",
+      path: "/orgs/{orgId}/forecast/tax-share",
+      tags,
+      summary: "A draw's tax share",
+      description:
+        "For reserves paid personally: what a draw on `date` (default today) should keep for taxes. Per part and tax year with a due date on or after the date, the target as of the date (actuals plus the scenario's projection, never below today's) less max(set aside, paid); `uncovered` is the sum. `items` fill `amount` (default: all of it) by the earliest next due date, then part position.",
+      security: bearerSecurity,
+      request: {
+        params: OrgParams,
+        query: z.object({
+          date: IsoDate.optional(),
+          amount: z.coerce.number().int().min(0).optional(),
+          scenario_id: Id.optional(),
+        }),
+      },
+      responses: {
+        200: json(
+          z
+            .object({
+              date: z.string(),
+              uncovered: Cents,
+              total: Cents,
+              items: z.array(TaxShareLine.extend({ amount: Cents })),
+            })
+            .openapi("DrawTaxShare"),
+        ),
+        ...errorResponses,
+      },
+    }),
+    async (c) => c.json(await drawTaxShare(c.get("org").handle.db, c.req.valid("query")), 200),
+  );
+
+  r.openapi(
+    createRoute({
       method: "post",
       path: "/orgs/{orgId}/forecast/draws",
       tags,
       summary: "Propose an owner draw",
       description:
-        "Debit Owner Draw, credit the bank account's ledger account, through the review policy. The review item carries the forecast as the server computed it. A draw over `draw_capacity` is never refused; `exceeds_capacity` says so. `pay_reserves` pays part of the amount out as reserve payments toward a part and tax year, each its own `reserve_payment` entry from the bank account (in book mode: debit the part's liability, clearing tax money held for the owner); only the remainder is the owner-draw entry, and `draw` is null when the payments take the whole amount. `reimburse_owner` pays back expenses the owner covered personally, recorded against a liability such as Due to Owner: in the same entry as the draw, debit that account (at most its balance owed) and Owner Draw for the rest, credit the bank. The payments and the reimbursement may not add up to more than the amount. `include_true_ups` also proposes a true-up of every book-mode reserve whose booked amount differs from its target (separate entries, each with the snapshot); one already pending is skipped.",
+        "Debit Owner Draw, credit the bank account's ledger account, through the review policy. The review item carries the forecast as the server computed it. A draw over `draw_capacity` is never refused; `exceeds_capacity` says so. `pay_reserves` pays part of the amount out as reserve payments toward a part and tax year, each its own `reserve_payment` entry from the bank account (in book mode: debit the part's liability, clearing tax money held for the owner); only the remainder is the owner-draw entry, and `draw` is null when the payments take the whole amount. `reimburse_owner` pays back expenses the owner covered personally, recorded against a liability such as Due to Owner: in the same entry as the draw, debit that account (at most its balance owed) and Owner Draw for the rest, credit the bank. The payments and the reimbursement may not add up to more than the amount. `set_aside` records what the owner keeps of the draw for reserves paid personally (see `GET /forecast/tax-share` for the catch-up share): one set-aside per part and tax year, linked to the draw entry, which stays the whole Owner Draw because the cash leaves the business; rejecting the draw removes them. They may not exceed the amount less the payments and the reimbursement; left out, nothing is set aside. `include_true_ups` also proposes a true-up of every book-mode reserve whose booked amount differs from its target (separate entries, each with the snapshot); one already pending is skipped.",
       security: bearerSecurity,
       request: {
         params: OrgParams,
@@ -821,6 +885,17 @@ export function forecastRoutes() {
               })
               .nullable()
               .optional(),
+            set_aside: z
+              .array(
+                z.object({
+                  part_id: Id.openapi({ description: "A part of a reserve paid personally" }),
+                  tax_year: z.number().int().min(1900).max(9999),
+                  amount: Cents.refine((n) => n > 0, "Must be positive"),
+                }),
+              )
+              .max(50)
+              .nullable()
+              .optional(),
           }),
         ),
       },
@@ -839,6 +914,7 @@ export function forecastRoutes() {
                 review_item_id: z.string().nullable(),
               }),
             ),
+            set_asides: z.array(ReserveSetAsideSchema),
             forecast_snapshot: SnapshotSchema,
             exceeds_capacity: z.boolean(),
             true_ups: z.array(
@@ -871,6 +947,7 @@ export function forecastRoutes() {
             status: p.result?.entry.status ?? null,
             review_item_id: p.result?.reviewItemId ?? null,
           })),
+          set_asides: out.set_asides,
           forecast_snapshot: out.forecast_snapshot,
           exceeds_capacity: out.exceeds_capacity,
           true_ups: out.true_ups.map(trueUpView),

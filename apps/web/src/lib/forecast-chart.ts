@@ -16,7 +16,8 @@ export type ChartStep = {
 /** Opening balance, then one step per day with a net movement, in date order. */
 export function balanceSteps(opening: number, start: string, flows: ForecastFlow[]): ChartStep[] {
   const byDate = new Map<string, ForecastFlow[]>();
-  for (const fl of flows) byDate.set(fl.date, [...(byDate.get(fl.date) ?? []), fl]);
+  // Off-balance flows (installments paid personally) don't move the business's cash.
+  for (const fl of flows) if (!fl.off_balance) byDate.set(fl.date, [...(byDate.get(fl.date) ?? []), fl]);
   const steps: ChartStep[] = [{ date: start, balance: opening, flows: [] }];
   let running = opening;
   for (const [date, fls] of [...byDate].sort(([a], [b]) => a.localeCompare(b))) {

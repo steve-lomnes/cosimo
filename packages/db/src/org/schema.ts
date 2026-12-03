@@ -862,7 +862,9 @@ export const forecastWindows = sqliteTable(
  * aside. Cosimo never computes tax; the rates and due dates are the person's. `track` mode only
  * reports the target; `book` mode also books it as a liability with true-up entries (Dr
  * `charge_account_id`, Owner Draw when null / Cr each part's liability account). The tax year starts
- * in `tax_year_start_month` and is named by the calendar year it starts in.
+ * in `tax_year_start_month` and is named by the calendar year it starts in. `paid_from` is
+ * `business` (installments are business cash outflows) or `personal` (the owner pays out of draws:
+ * installments are listed off the balance, and draws record set-asides; track mode only).
  */
 export const reserves = sqliteTable(
   "reserves",
@@ -880,6 +882,9 @@ export const reserves = sqliteTable(
     trueUpSchedule: text("true_up_schedule", { enum: ["manual", "monthly"] })
       .notNull()
       .default("manual"),
+    paidFrom: text("paid_from", { enum: ["business", "personal"] })
+      .notNull()
+      .default("business"),
     createdBy: text("created_by"),
     createdAt: text("created_at").notNull().default(now),
     updatedAt: text("updated_at").notNull().default(now),
@@ -890,6 +895,7 @@ export const reserves = sqliteTable(
     check("reserves_base_ck", sql`${t.base} in ('net_income')`),
     check("reserves_month_ck", sql`${t.taxYearStartMonth} between 1 and 12`),
     check("reserves_schedule_ck", sql`${t.trueUpSchedule} in ('manual','monthly')`),
+    check("reserves_paid_from_ck", sql`${t.paidFrom} in ('business','personal')`),
   ],
 );
 
@@ -943,6 +949,34 @@ export const reservePayments = sqliteTable(
     index("reserve_payments_part_idx").on(t.partId, t.taxYear),
     index("reserve_payments_entry_idx").on(t.entryId),
     check("reserve_payments_amount_pos", sql`${t.amount} > 0`),
+  ],
+);
+
+/**
+ * Money the owner kept aside for a part of a reserve paid personally, for a tax year (#142). A draw
+ * proposed with `set_aside` records one per part with `entry_id` the owner-draw entry (rejecting it
+ * removes them); one recorded by hand, for a draw taken outside Cosimo, has none.
+ */
+export const reserveSetAsides = sqliteTable(
+  "reserve_set_asides",
+  {
+    id: text("id").primaryKey(),
+    partId: text("part_id")
+      .notNull()
+      .references(() => reserveParts.id),
+    taxYear: integer("tax_year").notNull(),
+    date: text("date").notNull(),
+    amount: integer("amount").notNull(),
+    entryId: text("entry_id").references(() => journalEntries.id),
+    note: text("note"),
+    createdBy: text("created_by"),
+    createdByActor: text("created_by_actor").notNull().default("user"),
+    createdAt: text("created_at").notNull().default(now),
+  },
+  (t) => [
+    index("reserve_set_asides_part_idx").on(t.partId, t.taxYear),
+    index("reserve_set_asides_entry_idx").on(t.entryId),
+    check("reserve_set_asides_amount_pos", sql`${t.amount} > 0`),
   ],
 );
 

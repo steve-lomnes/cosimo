@@ -229,9 +229,115 @@ describe(`forecast flows and scenarios (${DB_MODE})`, () => {
       low_point: f.low_point.balance,
       buffer: 0,
       reserves_not_in_window: 0,
+      personal_reserves_uncovered: 0,
     });
     // Totals reconcile: inflow minus outflow of the buckets equals the last ending less the opening.
     expect(f.drivers.length).toBeGreaterThan(0);
+  });
+
+  test("each flow's net income effect (pnl) follows its source and the books' basis", async () => {
+    const o = await freshOrg("Forecast Pnl Co");
+    const inv = await invoice(o, 100_000, addDays(T, 5));
+    const b = await bill(o, 30_000, addDays(T, 2));
+    const next = addDays(T, 7);
+    const rent = await owner.json("POST", `${o.base}/recurring-templates`, {
+      kind: "bill",
+      name: "Rent",
+      contact_id: o.vendor,
+      run_mode: "draft",
+      schedule: { unit: "month", interval: 1, start_date: next, max_occurrences: 1 },
+      template: {
+        due_days: 10,
+        lines: [{ description: "Rent", amount: 50_000, account_id: o.acct["6090"] }],
+      },
+    });
+    const fee = await owner.json("POST", `${o.base}/recurring-templates`, {
+      kind: "entry",
+      name: "Bank fee",
+      run_mode: "post",
+      schedule: { unit: "month", interval: 1, start_date: next, max_occurrences: 1 },
+      template: {
+        lines: [
+          { account_id: o.acct["6090"], amount: 1_500 },
+          { account_id: o.acct["1000"], amount: -1_500 },
+        ],
+      },
+    });
+    expect([rent.status, fee.status]).toEqual([201, 201]);
+    // Income received, over the review threshold: it waits in review, so it isn't in the actuals.
+    await entry(o, addDays(T, 1), [
+      [o.acct["1000"]!, 300_000],
+      [o.acct["4000"]!, -300_000],
+    ]);
+    const unassigned = await item(o, {
+      name: "Side gig",
+      direction: "in",
+      amount: 5_000,
+      start_date: addDays(T, 3),
+    });
+    const drawItem = await item(o, {
+      kind: "draw",
+      name: "Planned draw",
+      direction: "out",
+      amount: 7_000,
+      start_date: addDays(T, 3),
+    });
+    const software = await item(o, {
+      name: "Software",
+      direction: "out",
+      amount: 2_000,
+      start_date: addDays(T, 4),
+      account_id: o.acct["6090"],
+    });
+    const transfer = await item(o, {
+      name: "Owner contribution",
+      direction: "in",
+      amount: 9_000,
+      start_date: addDays(T, 4),
+      account_id: o.acct["3100"],
+    });
+
+    const pnlOf = (f: any) => {
+      const flows = flowsOf(f);
+      const by = (pred: (x: any) => boolean) => flows.find(pred)?.pnl ?? null;
+      return {
+        inv: by((x) => x.id === `inv:${inv.id}`),
+        bill: by((x) => x.id === `bill:${b.id}`),
+        rent: by((x) => x.ref === rent.body.id),
+        fee: by((x) => x.ref === fee.body.id),
+        pending: by((x) => x.firmness === "pending"),
+        unassigned: by((x) => x.ref === unassigned.id),
+        draw: by((x) => x.ref === drawItem.id),
+        software: by((x) => x.ref === software.id),
+        transfer: by((x) => x.ref === transfer.id),
+      };
+    };
+    // Cash basis (the default): open documents count when the money moves, as do template documents.
+    expect(pnlOf(await get(o))).toEqual({
+      inv: { date: addDays(T, 5), amount: 100_000 },
+      bill: { date: addDays(T, 2), amount: -30_000 },
+      rent: { date: addDays(next, 10), amount: -50_000 },
+      fee: { date: next, amount: -1_500 },
+      pending: { date: addDays(T, 1), amount: 300_000 },
+      unassigned: { date: addDays(T, 3), amount: 5_000 },
+      draw: null,
+      software: { date: addDays(T, 4), amount: -2_000 },
+      transfer: null,
+    });
+
+    // Accrual: open documents are already in the actuals; template documents count on the run date.
+    expect((await owner.json("PATCH", `/api/v1/orgs/${o.id}`, { default_basis: "accrual" })).status).toBe(
+      200,
+    );
+    expect(pnlOf(await get(o))).toMatchObject({
+      inv: null,
+      bill: null,
+      rent: { date: next, amount: -50_000 },
+      fee: { date: next, amount: -1_500 },
+      pending: { date: addDays(T, 1), amount: 300_000 },
+      unassigned: { date: addDays(T, 3), amount: 5_000 },
+      draw: null,
+    });
   });
 
   test("lags default to 0, a lag moves invoices and bills, negative lags clamp to today, old keys are ignored", async () => {

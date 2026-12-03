@@ -18,6 +18,18 @@ describe("balanceSteps", () => {
       ["2026-11-20", 11_000, 2],
     ]);
   });
+
+  test("an off-balance flow (paid personally) makes no step", () => {
+    const steps = balanceSteps(10_000, "2026-11-14", [
+      flow("2026-11-16", -3_000, "rent"),
+      { ...flow("2026-11-16", -9_000, "tax"), source: "reserve", off_balance: true },
+      { ...flow("2026-11-18", -9_000, "tax2"), source: "reserve", off_balance: true },
+    ]);
+    expect(steps.map((s) => [s.date, s.balance, s.flows.length])).toEqual([
+      ["2026-11-14", 10_000, 0],
+      ["2026-11-16", 7_000, 1],
+    ]);
+  });
 });
 
 describe("niceTicks", () => {

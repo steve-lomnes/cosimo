@@ -62,6 +62,16 @@ export interface Flow {
   due_date?: IsoDate | null;
   /** Reserves: the tax year an installment belongs to. */
   tax_year?: number;
+  /**
+   * Listed but not counted: it doesn't move the balance, the totals, the low point, or draw
+   * capacity. A reserve paid from personal accounts (`paid_from = personal`) has these installments.
+   */
+  off_balance?: boolean;
+  /**
+   * The flow's effect on net income (positive raises it) and the date it counts on, for projecting
+   * reserves. Absent when the flow doesn't change net income (or is already in the actuals).
+   */
+  pnl?: { date: IsoDate; amount: number };
 }
 
 export interface ForecastOverride {
@@ -141,8 +151,15 @@ export function applyOverrides(flows: Flow[], overrides: ForecastOverride[]): Fl
         ) ?? overrides.find((x) => x.target_type === t.type && x.target_id === t.id && !x.target_date))
       : undefined;
     if (!o) out.push(f);
-    else if (o.action === "shift") out.push({ ...f, date: addDays(f.date, o.shift_days ?? 0) });
-    // exclude: dropped
+    else if (o.action === "shift") {
+      const days = o.shift_days ?? 0;
+      out.push({
+        ...f,
+        date: addDays(f.date, days),
+        ...(f.pnl ? { pnl: { ...f.pnl, date: addDays(f.pnl.date, days) } } : {}),
+      });
+    }
+    // exclude: dropped, its net income effect with it
   }
   return out;
 }
@@ -163,8 +180,21 @@ export interface LowPoint {
 
 export interface DrawCapacity {
   amount: number;
-  /** `reserves_not_in_window`: reserve amounts owed now that no outflow in the window pays. */
-  breakdown: { low_point: number; buffer: number; reserves_not_in_window: number };
+  /**
+   * Of `amount`, what to keep for taxes: what reserves paid from personal accounts owe to date and
+   * no set-aside or payment covers yet (`personal_reserves_uncovered`), at most `amount`.
+   */
+  tax_share: number;
+  /**
+   * `reserves_not_in_window`: business reserve amounts owed now that no outflow in the window pays.
+   * `personal_reserves_uncovered`: the catch-up share of personal reserves (see `taxShare`).
+   */
+  breakdown: {
+    low_point: number;
+    buffer: number;
+    reserves_not_in_window: number;
+    personal_reserves_uncovered: number;
+  };
   /** The largest outflows dated on or before the low point. */
   binding: Flow[];
 }
@@ -189,6 +219,8 @@ export function buildForecast(input: {
   assumptions: Pick<ForecastAssumptions, "min_cash_buffer">;
   /** Held back from draw capacity on top of the buffer (see `reservesNotInWindow`). */
   reservesNotInWindow?: number;
+  /** What personal reserves owe and no set-aside covers: the part of capacity to keep for taxes. */
+  personalReservesUncovered?: number;
 }): ForecastCore {
   const { today, openingCash } = input;
   const ranges = bucketRanges(today, input.window.bucket, input.window.periods);
@@ -209,9 +241,12 @@ export function buildForecast(input: {
     for (; i < flows.length && flows[i]!.date <= r.end; i++) {
       const f = flows[i]!;
       b.flows.push(f);
-      if (f.amount >= 0) b.inflow += f.amount;
-      else b.outflow -= f.amount;
-      balance += f.amount;
+      // Off-balance flows are listed only; the day's closing balance is still checked below.
+      if (!f.off_balance) {
+        if (f.amount >= 0) b.inflow += f.amount;
+        else b.outflow -= f.amount;
+        balance += f.amount;
+      }
       // The balance a day closes at: wait for the last flow of the date.
       if (flows[i + 1]?.date !== f.date && balance < low.balance) low = { balance, date: f.date };
     }
@@ -222,8 +257,10 @@ export function buildForecast(input: {
 
   const buffer = Math.max(0, input.assumptions.min_cash_buffer);
   const reserves = Math.max(0, input.reservesNotInWindow ?? 0);
+  const personal = Math.max(0, input.personalReservesUncovered ?? 0);
+  const amount = Math.max(0, low.balance - buffer - reserves);
   const binding = flows
-    .filter((f) => f.amount < 0 && f.date <= low.date)
+    .filter((f) => !f.off_balance && f.amount < 0 && f.date <= low.date)
     .sort(byAbsDesc)
     .slice(0, 5);
   return {
@@ -232,8 +269,14 @@ export function buildForecast(input: {
     buckets,
     low_point: low,
     draw_capacity: {
-      amount: Math.max(0, low.balance - buffer - reserves),
-      breakdown: { low_point: low.balance, buffer, reserves_not_in_window: reserves },
+      amount,
+      tax_share: Math.min(personal, amount),
+      breakdown: {
+        low_point: low.balance,
+        buffer,
+        reserves_not_in_window: reserves,
+        personal_reserves_uncovered: personal,
+      },
       binding,
     },
     drivers: [...flows].sort(byAbsDesc).slice(0, 10),

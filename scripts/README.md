@@ -78,3 +78,5 @@ cosign verify-blob \
 - `sh -n`, and `shellcheck` when it is installed
 
 `install.ps1` is only parsed, and only when `pwsh` is available.
+
+CI also runs both installers from the checkout against published releases: it installs the previous release, runs `cosimo upgrade`, and expects the latest release, on Linux and macOS (user and `--system`) and on Windows.

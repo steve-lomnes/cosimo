@@ -159,8 +159,10 @@ jobs:
           EXPECTED: ${{ steps.versions.outputs.previous }}
         run: |
           set -euo pipefail
-          out=$("$COSIMO_BIN" --version)
-          echo "$out"
+          piped=$("$COSIMO_BIN" --version)
+          "$COSIMO_BIN" --version > version.txt
+          out=$(cat version.txt)
+          echo "to a file: '$out'; through a pipe: '$piped'"
           [ "$out" = "cosimo $EXPECTED" ]
       - name: Init an instance without a service
         if: steps.versions.outputs.skip != 'true' && runner.os != 'Windows'
@@ -198,8 +200,10 @@ jobs:
           EXPECTED: ${{ steps.versions.outputs.latest }}
         run: |
           set -euo pipefail
-          out=$("$COSIMO_BIN" --version)
-          echo "$out"
+          piped=$("$COSIMO_BIN" --version)
+          "$COSIMO_BIN" --version > version.txt
+          out=$(cat version.txt)
+          echo "to a file: '$out'; through a pipe: '$piped'"
           [ "$out" = "cosimo $EXPECTED" ]
 
   build:

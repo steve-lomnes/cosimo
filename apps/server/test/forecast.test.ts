@@ -9,7 +9,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { org } from "@cosimo/db";
-import { addDays, today } from "@cosimo/shared";
+import { addDays, dueFromRule, parseTerms, type TermRule, today } from "@cosimo/shared";
 import { eq } from "drizzle-orm";
 import { exportOrg, importOrgArchive } from "../src/services/export.ts";
 import {
@@ -959,5 +959,101 @@ describe(`forecast in an export (${DB_MODE})`, () => {
       (await owner.json("GET", `${o.base}/forecast/overrides?scenario_id=${sc.id}`)).body.data,
     ).toHaveLength(1);
     expect((await owner.json("GET", `${o.base}/forecast/windows`)).body.data).toHaveLength(1);
+  });
+});
+
+describe(`forecast: recurring template due dates (${DB_MODE})`, () => {
+  const line = (o: Org, kind: "bill" | "invoice") => ({
+    description: "Item",
+    ...(kind === "bill" ? { amount: 40_000 } : { quantity_milli: 1000, unit_price: 40_000 }),
+    account_id: o.acct[kind === "bill" ? "6090" : "4000"],
+  });
+  async function template(
+    o: Org,
+    kind: "bill" | "invoice",
+    start: string,
+    body: Record<string, unknown> = {},
+  ) {
+    const { run_mode, ...rest } = body;
+    const r = await owner.json("POST", `${o.base}/recurring-templates`, {
+      kind,
+      name: `${kind} template`,
+      contact_id: kind === "bill" ? o.vendor : o.customer,
+      run_mode: run_mode ?? "draft",
+      schedule: { unit: "month", interval: 1, start_date: start },
+      template: { lines: [line(o, kind)], ...rest },
+    });
+    if (r.status !== 201) throw new Error(JSON.stringify(r.body));
+    return r.body;
+  }
+  const first = async (o: Org, id: string) => {
+    const f = await get(o);
+    const rows = flowsOf(f).filter((x: any) => x.ref === id);
+    return rows.sort((a: any, b: any) => a.id.localeCompare(b.id, undefined, { numeric: true }))[0];
+  };
+  const setOrgTerms = async (o: Org, terms: string) => {
+    const h = await env.ctx.orgs.mustOpen(o.id);
+    await h.write((tx) =>
+      tx.update(org.orgSettings).set({ defaultTerms: terms }).where(eq(org.orgSettings.id, 1)),
+    );
+  };
+  const start = addDays(T, 5);
+
+  test("a bill template without due_days is due issue + 30, plus the bill lag", async () => {
+    const o = await freshOrg("Forecast Tpl Bill Co");
+    await owner.json("PATCH", `${o.base}/forecast/scenarios/baseline`, {
+      assumptions: { collection_lag_days: 0, bill_lag_days: 2 },
+    });
+    const t = await template(o, "bill", start);
+    expect(await first(o, t.id)).toMatchObject({
+      date: addDays(start, 32),
+      due_date: addDays(start, 30),
+    });
+  });
+
+  test("explicit due_days is kept, including 0", async () => {
+    const o = await freshOrg("Forecast Tpl Days Co");
+    const b = await template(o, "bill", start, { due_days: 10 });
+    expect((await first(o, b.id)).due_date).toBe(addDays(start, 10));
+    const i = await template(o, "invoice", start, { due_days: 0 });
+    expect((await first(o, i.id)).due_date).toBe(start);
+  });
+
+  test("an invoice template without due_days uses its terms, then customer terms, then org terms, then Net 30", async () => {
+    const o = await freshOrg("Forecast Tpl Terms Co");
+    // Neither customer nor org terms beyond the org's seeded default.
+    const net30 = await template(o, "invoice", start);
+    expect((await first(o, net30.id)).due_date).toBe(addDays(start, 30));
+
+    await setOrgTerms(o, "Net 45");
+    expect((await first(o, net30.id)).due_date).toBe(addDays(start, 45));
+
+    await owner.json("PATCH", `${o.base}/contacts/${o.customer}`, { default_terms: "Net 15" });
+    expect((await first(o, net30.id)).due_date).toBe(addDays(start, 15));
+
+    const eom = await template(o, "invoice", start, { terms: "Due end of next month" });
+    expect((await first(o, eom.id)).due_date).toBe(
+      dueFromRule(start, parseTerms("Due end of next month") as TermRule),
+    );
+  });
+
+  test("a template run creates a document due when the forecast said, and the open one is not doubled", async () => {
+    const o = await freshOrg("Forecast Tpl Run Co");
+    const t = await template(o, "bill", T, { run_mode: "post" });
+    const planned = await first(o, t.id);
+    expect(planned).toMatchObject({ due_date: addDays(T, 30) });
+    const run = await owner.json("POST", `${o.base}/recurring-templates/${t.id}/run`, {});
+    expect(run.body).toMatchObject({ created: 1, error: null });
+    const docId = (await owner.json("GET", `${o.base}/recurring-templates/${t.id}`)).body.runs[0].doc_id;
+    const h = await env.ctx.orgs.mustOpen(o.id);
+    const made = await h.db.select().from(org.bills).where(eq(org.bills.id, docId)).get();
+    expect(made?.dueDate).toBe(planned.due_date);
+
+    const rows = flowsOf(await get(o)).filter((x: any) => x.ref === t.id || x.id === `bill:${docId}`);
+    const open = rows.find((x: any) => x.id === `bill:${docId}`);
+    const next = rows.find((x: any) => x.source === "recurring");
+    expect(open.due_date).toBe(addDays(T, 30));
+    expect(next.due_date).not.toBe(open.due_date);
+    expect(next.due_date > open.due_date).toBe(true);
   });
 });

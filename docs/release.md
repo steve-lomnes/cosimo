@@ -4,11 +4,14 @@ Releases are built by `.github/workflows/release.yml`.
 
 ## Cutting a release
 
-Every green push to `main` cuts a release automatically; there is nothing to run by hand for the
-common case. The version is never stored in source: `packages/shared/src/distribution.ts` reads it
-from a build-time global, injected by the workflow.
+Pushes to `main` don't publish. A release is cut when someone dispatches the workflow with no
+version (the unattended agent does this once at the end of each run, or right away for a fix to a
+broken release) and daily at 07:00 UTC. Both publish only if the latest `CI` run on `main`'s HEAD
+succeeded, and are no-ops when nothing releasable changed since the last tag. The version is never
+stored in source: `packages/shared/src/distribution.ts` reads it from a build-time global, injected
+by the workflow.
 
-`scripts/next-version.sh` computes the version once CI passes on `main`:
+`scripts/next-version.sh` computes the version on those runs:
 
 1. `prev` is the highest existing `v*` tag (by semver); with no tags yet, the release is `0.1.0`.
 2. If `HEAD` is already tagged, nothing is published (a re-run of an already-released commit is a

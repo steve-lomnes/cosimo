@@ -107,10 +107,19 @@ Merge only when every run is `completed` with a conclusion of `success`, `skippe
 ```sh
 gh api -X PUT "$R/pulls/PR/merge" -f merge_method=rebase --jq .merged
 ```
-After the merge, check the Release run that CI's completion on `main` triggers (`gh api "$R/actions/runs?branch=main&per_page=5"`). Note the tag it published, or that it failed.
+A merge no longer publishes a release; step 9 does that once at the end of the run. Note whether the merged PR is releasable (not `release:skip`, and not docs-only per `scripts/next-version.sh`).
+
+Urgent path: right after merging a fix for a broken release (a published binary that doesn't run, a broken upgrade or installer), wait for CI on `main` and dispatch Release at once, with the command in step 9, instead of waiting for the end of the run.
 
 ## 8. Clean up
 CLAUDE.md step 9, from the main checkout: remove the worktree, delete the local and remote branch, `git pull --ff-only --prune`. Remove `agent:in-progress` (`gh api -X DELETE "$R/issues/N/labels/agent:in-progress"`). The `Closes #N` footer closes the issue on merge; confirm it did.
+
+## 9. Release
+If anything releasable merged during the run (and you haven't already dispatched for it), wait with the Monitor tool and an until-loop, capped at about 40 minutes, for the `CI` run on `main`'s HEAD to finish with `success`. Then dispatch Release once:
+```sh
+gh api -X POST "$R/actions/workflows/release.yml/dispatches" -f ref=main
+```
+Watch that run (`gh api "$R/actions/workflows/release.yml/runs?per_page=1"`) until it completes, and note the tag it published, or that it failed. If the dispatch is refused (this session's GitHub access may not allow it), say so in the summary and leave it to the daily 07:00 UTC run.
 
 ## Stop and ask
 ```sh
@@ -122,4 +131,4 @@ gh api -X DELETE "$R/issues/N/labels/agent:in-progress" >/dev/null
 The comment says what you checked, the specific question or questions with the options you see and the one you'd pick, and what a person should do next: answer, then re-add `agent:ready`. Remove any worktree and branch you created for it. End every comment with the footer from the GitHub section of your instructions.
 
 ## Run summary
-End with a short report. Start with the sweep: the state of `main`, Dependabot PRs merged, fixed or closed, stuck PRs and what you did about them, findings filed, and checks you couldn't run. Then list each issue taken and its result (merged with the PR link and release tag, PR left open and why, or needs input with the question), stale claims, and skipped issues with the reason. If the PushNotification tool is available, send a one-line version of it.
+End with a short report. Start with the sweep: the state of `main`, Dependabot PRs merged, fixed or closed, stuck PRs and what you did about them, findings filed, and checks you couldn't run. Then list each issue taken and its result (merged with the PR link, PR left open and why, or needs input with the question), stale claims, and skipped issues with the reason. Then give the tag step 9 released, or that the release was left to the daily run (or nothing releasable merged). If the PushNotification tool is available, send a one-line version of it.

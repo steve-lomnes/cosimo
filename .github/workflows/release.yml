@@ -1,13 +1,12 @@
 name: Release
-on: # zizmor: ignore[dangerous-triggers] prepare requires workflow_run.event == 'push' below
-  workflow_run:
-    workflows: [CI]
-    types: [completed]
-    branches: [main]
+on:
+  # Daily backstop; the unattended agent also dispatches once at the end of each run.
+  schedule:
+    - cron: "0 7 * * *"
   workflow_dispatch:
     inputs:
       version:
-        description: "Version to release (X.Y.Z, no leading v). Empty = compute it from tags and merged-PR labels (release:major/minor/skip)."
+        description: "Version to release (X.Y.Z, no leading v). Empty = compute it from tags and merged-PR labels (release:major/minor/skip), and publish only if CI on main's HEAD succeeded."
         required: false
         default: ""
   push:
@@ -26,14 +25,12 @@ jobs:
   # Computes the version and whether to publish (scripts/next-version.sh has the auto-compute
   # logic: highest v* tag, bump from merged-PR release:* labels, skip for a docs-only diff or an
   # already-tagged HEAD). A hand-pushed tag or an explicit `version` input always publishes that
-  # exact version, bypassing auto-compute.
+  # exact version, bypassing auto-compute. A dispatch with no version, or the daily schedule,
+  # auto-computes and publishes only if the latest CI run on HEAD succeeded.
   prepare:
-    if: >-
-      github.event_name == 'push' || github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' &&
-       github.event.workflow_run.event == 'push')
     runs-on: ubuntu-latest
     permissions:
+      actions: read
       contents: read
       pull-requests: read
     outputs:
@@ -46,7 +43,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - name: Resolve the release version
@@ -74,7 +71,20 @@ jobs:
               echo "prerelease=$pre"
             } | tee -a "$GITHUB_OUTPUT"
           else
-            bash scripts/next-version.sh | tee -a "$GITHUB_OUTPUT"
+            # Schedule or dispatch with no version: publish only a commit whose CI passed.
+            ci=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&branch=main&event=push&per_page=1" --jq '.workflow_runs[0].conclusion // "none"')
+            if [ "$ci" = success ]; then
+              bash scripts/next-version.sh | tee -a "$GITHUB_OUTPUT"
+            else
+              echo "::notice::CI on $GITHUB_SHA is '$ci', not success; publishing nothing."
+              {
+                echo "version="
+                echo "tag="
+                echo "sha=$GITHUB_SHA"
+                echo "publish=false"
+                echo "prerelease=false"
+              } | tee -a "$GITHUB_OUTPUT"
+            fi
           fi
       - name: Short commit
         id: sc

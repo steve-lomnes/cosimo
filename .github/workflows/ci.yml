@@ -44,12 +44,20 @@ jobs:
             ghcr.io/tursodatabase/libsql-server:v0.24.32@sha256:dedf5273da945d90f3b85fe367ed8f821349117ac2c488bf43c4a6bf9f2123e0 \
             /bin/sqld --enable-namespaces --admin-listen-addr 0.0.0.0:8081
           for i in $(seq 1 30); do curl -sf http://127.0.0.1:8080/health && break; sleep 1; done
+          # A second server that keeps only 2 namespaces loaded, for the eviction retry test (#129).
+          docker run -d --name sqld-evict -p 8090:8090 -p 8091:8091 \
+            ghcr.io/tursodatabase/libsql-server:v0.24.32@sha256:dedf5273da945d90f3b85fe367ed8f821349117ac2c488bf43c4a6bf9f2123e0 \
+            /bin/sqld --enable-namespaces --max-active-namespaces 2 \
+            --http-listen-addr 0.0.0.0:8090 --admin-listen-addr 0.0.0.0:8091
+          for i in $(seq 1 30); do curl -sf http://127.0.0.1:8090/health && break; sleep 1; done
       - name: bun run test
         run: bun run test
         env:
           COSIMO_TEST_DB: ${{ matrix.db }}
           COSIMO_TEST_SQLD_URL: ${{ matrix.db == 'sqld' && 'http://localhost:8080' || '' }}
           COSIMO_TEST_SQLD_ADMIN: ${{ matrix.db == 'sqld' && 'http://127.0.0.1:8081' || '' }}
+          COSIMO_TEST_SQLD_EVICT_URL: ${{ matrix.db == 'sqld' && 'http://localhost:8090' || '' }}
+          COSIMO_TEST_SQLD_EVICT_ADMIN: ${{ matrix.db == 'sqld' && 'http://127.0.0.1:8091' || '' }}
 
   chain-hash:
     name: canonical hash (${{ matrix.os }})

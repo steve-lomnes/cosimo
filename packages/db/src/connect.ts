@@ -48,12 +48,64 @@ function isBusy(e: unknown): boolean {
   return e instanceof LibsqlError && /SQLITE_BUSY|database is locked/i.test(`${e.code} ${e.message}`);
 }
 
+/**
+ * sqld answers 404 for a moment while it evicts or reloads a namespace beyond
+ * `--max-active-namespaces`; the same request a moment later succeeds (#129).
+ */
+export function isTransientNotFound(e: unknown): boolean {
+  return e instanceof LibsqlError && e.code === "SERVER_ERROR" && /HTTP status 404/.test(e.message);
+}
+
+const NOT_FOUND_ATTEMPTS = 5;
+
+/** Backoff before retry `attempt` (0-based): 50, 100, 200, 400 ms. */
+function notFoundDelay(attempt: number): number {
+  return 50 * 2 ** attempt;
+}
+
+async function retryNotFound<T>(fn: () => Promise<T>): Promise<T> {
+  let first: unknown;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await fn();
+    } catch (e) {
+      if (isTransientNotFound(e)) {
+        first ??= e;
+        if (attempt < NOT_FOUND_ATTEMPTS - 1) {
+          await Bun.sleep(notFoundDelay(attempt));
+          continue;
+        }
+        throw first;
+      }
+      throw e;
+    }
+  }
+}
+
+/**
+ * Wrap a server-backed client so `execute` and `batch` retry transient 404s. Everything else
+ * (`transaction`, `close`, ...) passes through, bound to the real client.
+ */
+export function wrapClientWithRetry(client: Client): Client {
+  return new Proxy(client, {
+    get(target, prop) {
+      const value = Reflect.get(target, prop, target);
+      if (typeof value !== "function") return value;
+      if (prop === "execute" || prop === "batch") {
+        return (...args: unknown[]) => retryNotFound(() => value.apply(target, args));
+      }
+      return value.bind(target);
+    },
+  });
+}
+
 function open<S extends Record<string, unknown>>(url: string, schema: S, authToken?: string): DbHandle<S> {
   const local = isLocalUrl(url);
   if (local && url !== ":memory:") mkdirSync(dirname(localPathFromUrl(url)), { recursive: true });
-  const client = createClient(
+  const rawClient = createClient(
     local ? { url, timeout: 5000, intMode: "number" } : { url, authToken, intMode: "number" },
   );
+  const client = local ? rawClient : wrapClientWithRetry(rawClient);
   const db = drizzle(client, { schema });
   const mutex = mutexFor(url);
   let initialized: Promise<void> | null = null;
@@ -71,13 +123,24 @@ function open<S extends Record<string, unknown>>(url: string, schema: S, authTok
     async write(fn) {
       await init();
       return mutex.run(async () => {
-        for (let attempt = 0; ; attempt++) {
+        let busy = 0;
+        let notFound = 0;
+        let firstNotFound: unknown;
+        for (;;) {
           try {
             return await db.transaction(fn);
           } catch (e) {
-            if (isBusy(e) && attempt < 20) {
-              await Bun.sleep(50 * (attempt + 1));
+            if (isBusy(e) && busy < 20) {
+              await Bun.sleep(50 * ++busy);
               continue;
+            }
+            if (!local && isTransientNotFound(e)) {
+              firstNotFound ??= e;
+              if (notFound < NOT_FOUND_ATTEMPTS - 1) {
+                await Bun.sleep(notFoundDelay(notFound++));
+                continue;
+              }
+              throw firstNotFound;
             }
             throw e;
           }

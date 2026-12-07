@@ -119,6 +119,12 @@ the Plaid and SMTP settings survive without re-entering them.
 The local config and databases are left alone, so the old instance still works if you abandon the
 move. Once the new one is running, keep the old one stopped: two schedulers would both sync banks.
 
+A self-hosted libSQL server loads at most `--max-active-namespaces` organization databases at a time
+(default 100) and unloads one to make room above that. Cosimo retries the brief 404 a
+request gets while a namespace reloads, but a server with more active organizations than the limit
+spends its time reloading. If you expect more than 100 active organizations, raise the flag
+(`SQLD_MAX_ACTIVE_NAMESPACES` in the sqld container).
+
 ## Railway
 
 1. New project → **Deploy a Docker image** → `ghcr.io/steve-lomnes/cosimo:<version>`.

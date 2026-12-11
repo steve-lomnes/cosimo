@@ -597,6 +597,27 @@ describe(`pay links (${DB_MODE})`, () => {
     expect(fake.customers.filter((c) => c === customer).length).toBe(1);
   });
 
+  test("a credit memo lowers the next session to the net balance; a fully credited invoice shows paid", async () => {
+    const inv = await openInvoice(50_000);
+    const memo = await owner.json("POST", `${base()}/invoices/${inv.id}/credit-memos`, {
+      date: "2026-03-05",
+      amount: 20_000,
+    });
+    expect(memo.body.invoice.balance_due).toBe(30_000);
+    await checkout(memo.body.invoice);
+    expect(fake.created.at(-1)!.amount).toBe(30_000);
+    await owner.json("POST", `${base()}/invoices/${inv.id}/credit-memos`, {
+      date: "2026-03-06",
+      amount: 30_000,
+    });
+    expect((await getInvoice(inv.id)).status).toBe("paid");
+    const before = fake.created.length;
+    const page = await visit(inv.pay_url);
+    expect(page.status).toBe(200);
+    expect(await page.text()).toContain("paid");
+    expect(fake.created.length).toBe(before);
+  });
+
   test("a replaced session is closed, and one paid meanwhile is recorded instead of replaced", async () => {
     const inv = await openInvoice(40_000);
     const s1 = await checkout(inv);

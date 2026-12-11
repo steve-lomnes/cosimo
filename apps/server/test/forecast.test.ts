@@ -430,6 +430,24 @@ describe(`forecast flows and scenarios (${DB_MODE})`, () => {
     expect(flows.filter((x: any) => x.firmness === "pending").map((x: any) => x.amount)).toEqual([40_000]);
   });
 
+  test("a credit memo leaves the invoice's open balance, so the flow is the net amount", async () => {
+    const o = await freshOrg("Forecast Credit Co");
+    const inv = await invoice(o, 50_000, addDays(T, 4));
+    const r = await owner.json("POST", `${o.base}/invoices/${inv.id}/credit-memos`, {
+      date: T,
+      amount: 15_000,
+    });
+    expect(r.status).toBe(200);
+    expect(
+      flowsOf(await get(o))
+        .filter((x: any) => x.ref === inv.id)
+        .map((x: any) => x.amount),
+    ).toEqual([35_000]);
+    // Crediting the rest drops the flow.
+    await owner.json("POST", `${o.base}/invoices/${inv.id}/credit-memos`, { date: T, amount: 35_000 });
+    expect(flowsOf(await get(o)).filter((x: any) => x.ref === inv.id)).toEqual([]);
+  });
+
   test("scenarios hold only their changes: an item, an exclude override, an assumption override", async () => {
     const o = await freshOrg("Forecast Overlay Co");
     const b = await bill(o, 30_000, addDays(T, 2));

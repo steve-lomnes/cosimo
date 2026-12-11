@@ -10,7 +10,7 @@
  * review, and OAuth grants are always propose-only. Every write tool that touches the books takes
  * a `rationale` and returns the review item ID and status. Corrections to posted entries (reverse,
  * replace, and a payment's date) are proposals like any other write, and so is recording a customer
- * payment against invoices. Notes, contacts, and bank feed syncs don't touch the books, so they apply
+ * payment against invoices and a credit memo on one (removing a memo is a person's). Notes, contacts, and bank feed syncs don't touch the books, so they apply
  * directly and are recorded in the audit log (rules a sync runs still go through the review policy).
  * Receipts (the receipt inbox) don't touch the books either: creating, filling in, matching, and
  * dismissing one apply directly and are audited, while categorizing the matched transaction still
@@ -53,6 +53,7 @@ import {
 } from "./banking.ts";
 import { holdBillDraftTx } from "./bill-review.ts";
 import { contactView, createContactTx, listContacts, updateContactTx } from "./contacts.ts";
+import { issueCreditMemoTx } from "./credit-memos.ts";
 import { dashboard } from "./dashboard.ts";
 import {
   createBillTx,
@@ -689,7 +690,7 @@ tool({
   name: "list_invoices",
   title: "List invoices",
   description:
-    "Invoices to customers, with status, balance due, and whether each is overdue. Each invoice also says whether it accepts online payment (online_payment_enabled), its customer pay link (pay_url; none while the balance due is under Stripe's $0.50 minimum) or hand-entered payment link (manual_pay_url), whether a bank payment is still processing (online_pay_status), when the customer first opened the link, and why the link last failed (pay_error). Payments made online are recorded automatically. Refunds and disputes (chargebacks) made in Stripe are proposed as entries that wait for review; online_refunded and online_disputed are the posted amounts, refund_pending_review says one is waiting, and refund_rejected that one was rejected and must be booked by hand. A refunded invoice stays paid. For bills from vendors use list_bills instead. To record a customer payment use record_invoice_payment, and to see payments already received (or waiting in review) use list_invoice_payments.",
+    "Invoices to customers, with status, balance due, and whether each is overdue. Each invoice also says whether it accepts online payment (online_payment_enabled), its customer pay link (pay_url; none while the balance due is under Stripe's $0.50 minimum) or hand-entered payment link (manual_pay_url), whether a bank payment is still processing (online_pay_status), when the customer first opened the link, and why the link last failed (pay_error). Payments made online are recorded automatically. Refunds and disputes (chargebacks) made in Stripe are proposed as entries that wait for review; online_refunded and online_disputed are the posted amounts, refund_pending_review says one is waiting, and refund_rejected that one was rejected and must be booked by hand. A refunded invoice stays paid. amount_credited is what credit memos took off, and balance_due is net of payments and credits (propose_credit_memo issues one). For bills from vendors use list_bills instead. To record a customer payment use record_invoice_payment, and to see payments already received (or waiting in review) use list_invoice_payments.",
   money: true,
   input: z.object({
     status: z.array(z.enum(["draft", "sent", "partial", "paid", "void"])).optional(),
@@ -997,11 +998,11 @@ tool({
             "These invoices belong to different customers; record one payment per customer.",
             "contact_mismatch",
           );
-        const { open, posted } = await openBalance(tx, "invoice", inv.id, true);
+        const { open, posted, credited } = await openBalance(tx, "invoice", inv.id, true);
         const amount = x.amount ?? Math.min(open, left);
         if (amount <= 0)
           throw unprocessable(
-            `Nothing to apply to invoice ${inv.number}: it has no open balance (payments waiting in review count; withdraw your own with withdraw_proposal if it was wrong), or the payment is already fully allocated.`,
+            `Nothing to apply to invoice ${inv.number}: it has no open balance (payments and credit memos waiting in review count; withdraw your own with withdraw_proposal if it was wrong), or the payment is already fully allocated.`,
             "over_applied",
           );
         left -= amount;
@@ -1009,7 +1010,7 @@ tool({
           id: inv.id,
           number: inv.number,
           customerId: inv.customerId,
-          balance: inv.total - posted,
+          balance: inv.total - posted - credited,
           amount,
         });
       }
@@ -1054,6 +1055,66 @@ tool({
           applied: x.amount,
           balance_due_after: x.balance - x.amount,
         })),
+      };
+    });
+  },
+});
+
+tool({
+  name: "propose_credit_memo",
+  title: "Propose a credit memo on an invoice",
+  description:
+    "Propose a credit memo that lowers what a customer owes on one invoice without cash coming in. Use it when the customer paid less on purpose and the owner accepted it (for example a card fee left unpaid on a wire), or for a price adjustment or goodwill discount after the invoice was sent. For a short payment, record the payment first with record_invoice_payment, then propose the memo for the difference. It always waits in the review queue; approval posts Refunds and Allowances (or the account given) against Accounts Receivable and moves the invoice to paid or partial. The amount defaults to the invoice's open balance, and payments and credit memos waiting in review count against it. Refuses: more than is open, and invoices that are draft or void. There is no standalone customer credit, and an assistant can't remove a memo (a person does that on the invoice page).",
+  write: true,
+  money: true,
+  input: z.object({
+    invoice: z.string().describe("Invoice ID or number"),
+    amount: cents(
+      "The credit. Omit to credit the whole open balance (after what is waiting in review).",
+      "positive",
+    ).optional(),
+    date: IsoDate.describe("The memo's date; it posts on this date, not before the invoice date."),
+    account: z
+      .string()
+      .optional()
+      .describe(
+        "Income or expense account ID or code to debit. Omit for Refunds and Allowances (4050), created if missing.",
+      ),
+    reason: z.string().max(500).optional().describe("Printed on the invoice next to the credit."),
+    rationale: Rationale,
+  }),
+  async run(t, i) {
+    requireWriter(t);
+    const accountRef = i.account ? await accountId(t, i.account) : null;
+    return t.scope.handle.write(async (tx) => {
+      const inv =
+        (await tx.select().from(org.invoices).where(eq(org.invoices.id, i.invoice)).get()) ??
+        (await tx.select().from(org.invoices).where(eq(org.invoices.number, i.invoice)).get());
+      if (!inv) throw notFound(`Invoice ${i.invoice}`);
+      const { open } = await openBalance(tx, "invoice", inv.id, true);
+      const amount = i.amount ?? open;
+      if (amount <= 0)
+        throw unprocessable(
+          `Nothing to credit on invoice ${inv.number}: it has no open balance (payments and credit memos waiting in review count; withdraw your own with withdraw_proposal if it was wrong).`,
+          "over_applied",
+        );
+      const r = await issueCreditMemoTx(
+        tx,
+        t.scope.id,
+        t.scope.actor,
+        inv.id,
+        { date: i.date, amount, account_id: accountRef, reason: i.reason ?? null },
+        {
+          requireReview: "Credit memos an AI assistant proposes wait for review.",
+          rationale: i.rationale,
+          countPending: true,
+        },
+      );
+      return {
+        ...outcome(r.result),
+        credit_memo: r.memo,
+        invoice_number: inv.number,
+        balance_due_after_approval: open - amount,
       };
     });
   },

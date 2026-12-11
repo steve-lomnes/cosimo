@@ -29,7 +29,13 @@ type EntryRow = typeof org.journalEntries.$inferSelect;
 type LineRow = typeof org.journalLines.$inferSelect;
 
 /** Entries created by documents; only the document flows may reverse them (SPEC §6 #8). */
-export const DOCUMENT_SOURCES: SourceType[] = ["invoice", "invoice_payment", "bill", "bill_payment"];
+export const DOCUMENT_SOURCES: SourceType[] = [
+  "invoice",
+  "invoice_payment",
+  "bill",
+  "bill_payment",
+  "credit_memo",
+];
 
 export interface EntryInput {
   date: string;
@@ -686,7 +692,7 @@ export async function reverseEntryTx(
   await assertReversible(tx, entryId, null);
   if (!input.allowDocument && DOCUMENT_SOURCES.includes(orig.source_type as SourceType)) {
     throw conflict(
-      "This entry was created by a document (invoice, bill, or payment). Void the document instead.",
+      "This entry was created by a document (invoice, bill, payment, or credit memo). Void or remove the document instead.",
       "document_entry",
     );
   }

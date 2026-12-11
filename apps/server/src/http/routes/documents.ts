@@ -18,6 +18,7 @@ import {
   mustGetContact,
   updateContactTx,
 } from "../../services/contacts.ts";
+import { issueCreditMemoTx, listCreditMemos, removeCreditMemoTx } from "../../services/credit-memos.ts";
 import {
   applyPaymentTx,
   type BillView,
@@ -115,6 +116,28 @@ const DocLine = z.object({
   account_id: Id,
 });
 
+const CreditMemoSchema = z
+  .object({
+    id: z.string(),
+    invoice_id: z.string(),
+    invoice_number: z.string(),
+    customer_name: z.string(),
+    date: z.string(),
+    amount: Cents,
+    account_id: z.string().describe("The account debited (Refunds and Allowances by default)."),
+    account_name: z.string(),
+    reason: z.string().nullable().describe("Printed on the invoice next to the credit."),
+    entry_id: z.string().nullable(),
+    entry_status: z
+      .string()
+      .nullable()
+      .describe("`posted` once it counts against the invoice; `pending_review` while it waits."),
+    created_by_actor: z.string(),
+    created_at: z.string(),
+    voided_at: z.string().nullable().describe("When the memo was removed (or its entry rejected)."),
+  })
+  .openapi("CreditMemo");
+
 export const InvoiceSchema = z
   .object({
     id: z.string(),
@@ -130,7 +153,8 @@ export const InvoiceSchema = z
     subtotal: Cents,
     total: Cents,
     amount_paid: Cents,
-    balance_due: Cents,
+    amount_credited: Cents.describe("Posted credit memos that are not removed."),
+    balance_due: Cents.describe("Total less amount paid and amount credited (0 when void)."),
     overdue: z.boolean(),
     memo: z.string().nullable(),
     terms: z.string().nullable(),
@@ -185,6 +209,9 @@ export const InvoiceSchema = z
         account_id: z.string(),
       }),
     ),
+    credit_memos: z
+      .array(CreditMemoSchema)
+      .describe("Credit memos on this invoice, oldest first, removed ones included."),
   })
   .openapi("Invoice");
 const InvoiceInput = z.object({
@@ -297,6 +324,9 @@ const SubmitInfo = z.object({
 const P = (name: string) => OrgParams.extend({ [name]: Id.openapi({ param: { name, in: "path" } }) });
 const ContactParams = P("contactId");
 const InvoiceParams = P("invoiceId");
+const CreditMemoParams = InvoiceParams.extend({
+  creditMemoId: Id.openapi({ param: { name: "creditMemoId", in: "path" } }),
+});
 const BillParams = P("billId");
 const PaymentParams = P("paymentId");
 const AttachmentParams = P("attachmentId");
@@ -638,6 +668,78 @@ export function documentRoutes() {
         await invoiceView(
           o.handle.db,
           await mustGetInvoice(o.handle.db, id),
+          await payLinker(c.get("ctx"), o.handle.db, o.id),
+        ),
+        200,
+      );
+    },
+  );
+  r.openapi(
+    createRoute({
+      method: "post",
+      path: "/orgs/{orgId}/invoices/{invoiceId}/credit-memos",
+      tags: ["Invoices"],
+      summary: "Issue a credit memo on an invoice",
+      description:
+        "Lowers what the customer owes without cash coming in (a short payment you accept, a price adjustment), for at most the open balance. Posts Refunds and Allowances (or the account given, income or expense) against accounts receivable; it may wait in the review queue first, and counts against the invoice once posted.",
+      security: bearerSecurity,
+      request: {
+        params: InvoiceParams,
+        body: jsonBody(
+          z.object({
+            date: IsoDate,
+            amount: Cents.refine((n) => n > 0, "Must be positive"),
+            account_id: Id.nullable().optional(),
+            reason: z.string().trim().max(500).nullable().optional(),
+            lock_override_note: z.string().max(1000).nullable().optional(),
+          }),
+        ),
+      },
+      responses: {
+        200: json(z.object({ invoice: InvoiceSchema, credit_memo: CreditMemoSchema }).merge(SubmitInfo)),
+        ...errorResponses,
+      },
+    }),
+    async (c) => {
+      const o = requireWriter(c);
+      const id = c.req.valid("param").invoiceId as string;
+      const res = await o.handle.write((tx) => issueCreditMemoTx(tx, o.id, o.actor, id, c.req.valid("json")));
+      const inv = await invoiceView(
+        o.handle.db,
+        await mustGetInvoice(o.handle.db, id),
+        await payLinker(c.get("ctx"), o.handle.db, o.id),
+      );
+      const memo = inv.credit_memos.find((m) => m.id === res.memo.id) ?? res.memo;
+      return c.json({ invoice: inv, credit_memo: memo, ...submitInfo(res.result) }, 200);
+    },
+  );
+  r.openapi(
+    createRoute({
+      method: "post",
+      path: "/orgs/{orgId}/invoices/{invoiceId}/credit-memos/{creditMemoId}/remove",
+      tags: ["Invoices"],
+      summary: "Remove a credit memo (reverses its entry and reopens the balance)",
+      description:
+        "People and full-access API tokens only. A posted memo's entry is reversed on `date` (today by default); one waiting in review is rejected. The memo stays on the invoice, marked removed.",
+      security: bearerSecurity,
+      request: {
+        params: CreditMemoParams,
+        body: jsonBody(z.object({ date: IsoDate.nullable().optional() })),
+      },
+      responses: { 200: json(InvoiceSchema), ...errorResponses },
+    }),
+    async (c) => {
+      const o = requireWriter(c);
+      const { invoiceId, creditMemoId } = c.req.valid("param") as { invoiceId: string; creditMemoId: string };
+      await o.handle.write(async (tx) => {
+        const memos = await listCreditMemos(tx, invoiceId);
+        if (!memos.some((m) => m.id === creditMemoId)) throw notFound("Credit memo");
+        await removeCreditMemoTx(tx, o.id, o.actor, creditMemoId, c.req.valid("json").date);
+      });
+      return c.json(
+        await invoiceView(
+          o.handle.db,
+          await mustGetInvoice(o.handle.db, invoiceId),
           await payLinker(c.get("ctx"), o.handle.db, o.id),
         ),
         200,

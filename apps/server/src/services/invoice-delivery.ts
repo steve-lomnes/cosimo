@@ -50,6 +50,9 @@ export async function invoicePdf(ctx: AppContext, db: Reader, orgId: string, inv
       total: v.total,
       amountPaid: v.amount_paid,
       balanceDue: v.balance_due,
+      credits: v.credit_memos
+        .filter((m) => !m.voided_at && m.entry_status === "posted")
+        .map((m) => ({ date: m.date, amount: m.amount, reason: m.reason })),
     },
     customer: {
       name: customer?.name ?? v.customer_name,
@@ -96,9 +99,10 @@ export async function emailInvoice(
   if (!to)
     throw unprocessable("The customer has no email address. Add one or enter a recipient.", "no_recipient");
   const due = fmtMoney(v.balance_due, v.currency);
+  // After payments or credit memos, say what is still owed.
   const intro = opts.reminder
     ? `This is a friendly reminder that invoice ${v.number} for ${due} was due on ${v.due_date}.`
-    : `Please find invoice ${v.number} for ${fmtMoney(v.total, v.currency)} attached, due ${v.due_date}.`;
+    : `Please find invoice ${v.number} for ${fmtMoney(v.total, v.currency)} attached, due ${v.due_date}.${v.balance_due !== v.total ? ` The balance due is ${due}.` : ""}`;
   const text = [
     `Hello ${v.customer_name},`,
     opts.message?.trim() || intro,

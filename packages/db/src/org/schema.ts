@@ -190,6 +190,8 @@ export const invoices = sqliteTable(
     subtotal: integer("subtotal").notNull().default(0),
     total: integer("total").notNull().default(0),
     amountPaid: integer("amount_paid").notNull().default(0),
+    /** Live credit memos (not removed, entry posted); the balance due is total − paid − credited. */
+    amountCredited: integer("amount_credited").notNull().default(0),
     memo: text("memo"),
     terms: text("terms"),
     entryId: text("entry_id"),
@@ -325,6 +327,38 @@ export const paymentApplications = sqliteTable(
     primaryKey({ columns: [t.paymentId, t.documentType, t.documentId] }),
     index("payment_applications_doc_idx").on(t.documentType, t.documentId),
     check("payment_applications_amount_pos", sql`${t.amount} > 0`),
+  ],
+);
+
+/**
+ * A credit memo on one invoice (#149): it lowers what the customer owes without cash coming in,
+ * posting Dr `account_id` (Refunds and Allowances by default) / Cr Accounts Receivable through
+ * `entry_id` (`source_type = 'credit_memo'`). It counts against the invoice once that entry posts.
+ * Removing one reverses (or rejects) the entry and sets `voided_at`; the row stays for history.
+ */
+export const creditMemos = sqliteTable(
+  "credit_memos",
+  {
+    id: text("id").primaryKey(),
+    invoiceId: text("invoice_id")
+      .notNull()
+      .references(() => invoices.id),
+    date: text("date").notNull(),
+    amount: integer("amount").notNull(),
+    accountId: text("account_id")
+      .notNull()
+      .references(() => accounts.id),
+    /** Printed on the invoice next to the credit. */
+    reason: text("reason"),
+    entryId: text("entry_id").references(() => journalEntries.id),
+    createdBy: text("created_by"),
+    createdByActor: text("created_by_actor").notNull().default("user"),
+    createdAt: text("created_at").notNull().default(now),
+    voidedAt: text("voided_at"),
+  },
+  (t) => [
+    index("credit_memos_invoice_idx").on(t.invoiceId),
+    check("credit_memos_amount_pos", sql`${t.amount} > 0`),
   ],
 );
 

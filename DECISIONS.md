@@ -575,3 +575,20 @@ Choices made during the build. SPEC.md is the source of truth for requirements; 
   manual estimate. A planned item without an account counts as income or expense by its direction,
   and the Reserves page lists the items it assumed this for. The forecast gathers flows to the end
   of the last tax year due in the window (at most a year past it) so the year can be projected.
+- **Credit memos are an action on one invoice** (#149, owner decision 2026-12-10): a short payment
+  the business accepts, or a price adjustment after sending, had no clean path (voiding is refused
+  once a payment is applied, and a manual entry leaves the invoice open). A memo belongs to one
+  invoice, is at most its open balance, and posts one `credit_memo` entry, Dr the chosen income or
+  expense account (4050 Refunds and Allowances by default, the same lookup as online refunds) / Cr
+  A/R. There is no Credit memos list, tab, or page, no number, PDF, or email of its own; the invoice's
+  PDF and email show the credit. `invoices.amount_credited` holds live memos (not removed, entry
+  posted), and `recomputeDocTx` settles an invoice by payments and credits together. Assistants'
+  memos always go to review, and what waits in review counts against the balance for them, as for
+  payments. Only people remove a memo (reversed, or rejected while pending); the row stays.
+- **A credit memo has no cash-basis effect** (#149): it moves no cash, so `cash-basis.ts` removes
+  `credit_memo` entries with invoice and bill entries, and the credited part of the invoice is never
+  paid, so it is never recognized as income. Cash-basis income is what was received; accrual shows
+  the full invoice and the Refunds and Allowances debit.
+- **Credit memo follow-ups, out of scope for #149**: standalone customer credit, and one memo applied
+  across several invoices; refunds of a credit; vendor credits on bills; credits on recurring
+  templates; importing credit memos from other products (QBO, Xero, Wave).

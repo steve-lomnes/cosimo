@@ -22,6 +22,7 @@ import type { ActorInfo } from "./actor.ts";
 import { appendAudit } from "./audit.ts";
 import { assertReviewable, bankTxnView, mustGetBankAccount, mustGetBankTxn } from "./banking.ts";
 import { mustGetContact } from "./contacts.ts";
+import { listCreditMemos } from "./credit-memos.ts";
 import {
   accountMap,
   getEntry,
@@ -95,17 +96,17 @@ export function resolveTerms(o: {
   return { terms, due };
 }
 
-function canReverseDocuments(a: ActorInfo) {
+export function canReverseDocuments(a: ActorInfo, what = "Voiding") {
   if (a.actor === "mcp" || a.proposeOnly)
-    throw forbidden("Voiding needs a person or a full-access API token.");
+    throw forbidden(`${what} needs a person or a full-access API token.`);
 }
 
 /** A person (or full API token) voiding a document posts the reversal directly. */
-const reversalOpts = (a: ActorInfo) => ({
+export const reversalOpts = (a: ActorInfo) => ({
   forcePost: a.actor === "user" || (a.actor === "api_token" && !a.proposeOnly),
 });
 
-async function entryStatus(db: Reader, entryId: string | null) {
+export async function entryStatus(db: Reader, entryId: string | null) {
   if (!entryId) return null;
   const e = await db
     .select({ status: org.journalEntries.status })
@@ -154,7 +155,49 @@ async function pendingAppliedTo(db: Reader, type: DocType, id: string) {
   return Number(r?.total ?? 0);
 }
 
-/** Recompute amount paid and status of a document from its live applications and entry. */
+/** Credit memos on an invoice, by the state of their entry, that are not removed. */
+function creditConds(invoiceId: string, status: "posted" | "pending_review") {
+  return [
+    eq(org.creditMemos.invoiceId, invoiceId),
+    isNull(org.creditMemos.voidedAt),
+    eq(org.journalEntries.status, status),
+  ];
+}
+
+/** Sum of live credit memos on an invoice: not removed and its entry posted (dated by `asOf`). */
+export async function creditedTo(db: Reader, invoiceId: string, asOf?: string) {
+  const conds: SQL[] = creditConds(invoiceId, "posted");
+  if (asOf) conds.push(lte(org.creditMemos.date, asOf));
+  const r = await db
+    .select({ total: sql<number>`coalesce(sum(${org.creditMemos.amount}), 0)` })
+    .from(org.creditMemos)
+    .innerJoin(org.journalEntries, eq(org.journalEntries.id, org.creditMemos.entryId))
+    .where(and(...conds))
+    .get();
+  return Number(r?.total ?? 0);
+}
+
+/** Sum of credit memos on an invoice still waiting in review (not yet counted by creditedTo). */
+export async function pendingCreditedTo(db: Reader, invoiceId: string) {
+  const r = await db
+    .select({ total: sql<number>`coalesce(sum(${org.creditMemos.amount}), 0)` })
+    .from(org.creditMemos)
+    .innerJoin(org.journalEntries, eq(org.journalEntries.id, org.creditMemos.entryId))
+    .where(and(...creditConds(invoiceId, "pending_review")))
+    .get();
+  return Number(r?.total ?? 0);
+}
+
+/** What the customer still owes on an invoice: the total less posted payments and live credit memos. */
+export function invoiceBalance(inv: Pick<InvoiceRow, "total" | "amountPaid" | "amountCredited">) {
+  return inv.total - inv.amountPaid - inv.amountCredited;
+}
+
+/**
+ * Recompute amount paid (and, for an invoice, amount credited) and status of a document from its
+ * live applications, credit memos and entry. A document is settled by payments and credits
+ * together: paid once they reach the total, partial while either is above zero and they don't.
+ */
 export async function recomputeDocTx(tx: OrgTx, type: DocType, id: string) {
   const table = type === "invoice" ? org.invoices : org.bills;
   const doc = (await tx.select().from(table).where(eq(table.id, id)).get()) as
@@ -163,16 +206,22 @@ export async function recomputeDocTx(tx: OrgTx, type: DocType, id: string) {
     | undefined;
   if (!doc) return;
   const paid = await appliedTo(tx, type, id);
+  const credited = type === "invoice" ? await creditedTo(tx, id) : 0;
+  const settled = paid + credited;
   const posted = (await entryStatus(tx, doc.entryId)) === "posted";
   let status: string;
   if (doc.voidedAt) status = "void";
   else if (!posted) status = "draft";
-  else if (paid <= 0) status = type === "invoice" ? "sent" : "open";
-  else if (paid < doc.total) status = "partial";
+  else if (settled <= 0) status = type === "invoice" ? "sent" : "open";
+  else if (settled < doc.total) status = "partial";
   else status = "paid";
   await tx
     .update(table)
-    .set({ amountPaid: paid, status: status as never })
+    .set({
+      amountPaid: paid,
+      ...(type === "invoice" ? { amountCredited: credited } : {}),
+      status: status as never,
+    })
     .where(eq(table.id, id));
 }
 
@@ -217,6 +266,7 @@ export async function invoiceView(db: Reader, inv: InvoiceRow, link?: PayLinker)
   const customer = await db.select().from(org.contacts).where(eq(org.contacts.id, inv.customerId)).get();
   const es = await entryStatus(db, inv.entryId);
   const online = await onlineAdjustments(db, inv.id);
+  const credits = await listCreditMemos(db, inv.id);
   return {
     id: inv.id,
     number: inv.number,
@@ -231,7 +281,8 @@ export async function invoiceView(db: Reader, inv: InvoiceRow, link?: PayLinker)
     subtotal: inv.subtotal,
     total: inv.total,
     amount_paid: inv.amountPaid,
-    balance_due: inv.status === "void" ? 0 : inv.total - inv.amountPaid,
+    amount_credited: inv.amountCredited,
+    balance_due: inv.status === "void" ? 0 : invoiceBalance(inv),
     overdue: (inv.status === "sent" || inv.status === "partial") && inv.dueDate < today(),
     memo: inv.memo,
     terms: inv.terms,
@@ -258,6 +309,7 @@ export async function invoiceView(db: Reader, inv: InvoiceRow, link?: PayLinker)
       amount: l.amount,
       account_id: l.incomeAccountId,
     })),
+    credit_memos: credits,
   };
 }
 export type InvoiceView = Awaited<ReturnType<typeof invoiceView>>;
@@ -651,6 +703,9 @@ async function voidDocTx(
   if (doc.voidedAt) throw conflict("Already void.", "invalid_state");
   if ((await liveApplications(tx, type, id)).length) {
     throw conflict("Payments are applied to this document. Void or unapply them first.", "has_payments");
+  }
+  if (type === "invoice" && (await listCreditMemos(tx, id)).some((m) => !m.voided_at)) {
+    throw conflict("Remove the credit memos on this invoice first.", "has_credits");
   }
   const es = await entryStatus(tx, doc.entryId);
   if (es === "posted") {
@@ -1047,13 +1102,17 @@ async function checkApplications(
       );
     }
     const posted = await appliedTo(tx, type, doc.id);
-    const pending = opts.countPending ? await pendingAppliedTo(tx, type, doc.id) : 0;
-    const open = doc.total - posted - pending;
+    const credited = type === "invoice" ? await creditedTo(tx, doc.id) : 0;
+    const pending = opts.countPending
+      ? (await pendingAppliedTo(tx, type, doc.id)) +
+        (type === "invoice" ? await pendingCreditedTo(tx, doc.id) : 0)
+      : 0;
+    const open = doc.total - posted - credited - pending;
     if (x.amount > open) {
       const label = `${type === "invoice" ? "Invoice" : "Bill"} ${"number" in doc ? doc.number : (doc.billNumber ?? "")}`;
       throw unprocessable(
         pending > 0
-          ? `${label} has ${(open / 100).toFixed(2)} open, because ${(pending / 100).toFixed(2)} more is already waiting in review. A person must approve or reject that payment first (an assistant can withdraw its own with withdraw_proposal).`
+          ? `${label} has ${(open / 100).toFixed(2)} open, because ${(pending / 100).toFixed(2)} more is already waiting in review. A person must approve or reject that payment or credit memo first (an assistant can withdraw its own with withdraw_proposal).`
           : `That is more than the ${(open / 100).toFixed(2)} still open on this document.`,
         "over_applied",
       );
@@ -1062,12 +1121,18 @@ async function checkApplications(
   return type;
 }
 
-/** What is still open on a posted invoice or bill: total less posted applications (and, optionally, those waiting in review). */
+/**
+ * What is still open on a posted invoice or bill: total less posted applications and an invoice's
+ * live credit memos (and, optionally, payments and credit memos waiting in review).
+ */
 export async function openBalance(db: Reader, type: DocType, id: string, countPending = false) {
   const doc = type === "invoice" ? await mustGetInvoice(db, id) : await mustGetBill(db, id);
   const posted = await appliedTo(db, type, id);
-  const pending = countPending ? await pendingAppliedTo(db, type, id) : 0;
-  return { doc, open: doc.total - posted - pending, posted };
+  const credited = type === "invoice" ? await creditedTo(db, id) : 0;
+  const pending = countPending
+    ? (await pendingAppliedTo(db, type, id)) + (type === "invoice" ? await pendingCreditedTo(db, id) : 0)
+    : 0;
+  return { doc, open: doc.total - posted - credited - pending, posted, credited };
 }
 
 /**
@@ -1518,10 +1583,11 @@ async function assertPaymentStillApplies(tx: OrgTx, _orgId: string, e: { source_
         "over_applied",
       );
     }
-    const open = Math.max(0, doc.total - (await appliedTo(tx, type, doc.id)));
+    const credited = type === "invoice" ? await creditedTo(tx, doc.id) : 0;
+    const open = Math.max(0, doc.total - (await appliedTo(tx, type, doc.id)) - credited);
     if (x.amount > open) {
       throw conflict(
-        `${label} ${number} now has $${(open / 100).toFixed(2)} open; another payment was recorded after this one was proposed. Reject this one if it is a duplicate.`,
+        `${label} ${number} now has $${(open / 100).toFixed(2)} open; another payment${credited ? " or a credit memo" : ""} was recorded after this one was proposed. Reject this one if it is a duplicate.`,
         "over_applied",
       );
     }

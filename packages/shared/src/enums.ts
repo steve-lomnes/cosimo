@@ -64,6 +64,7 @@ export const SOURCE_TYPES = [
   "owner_draw",
   "reserve_true_up",
   "reserve_payment",
+  "credit_memo",
 ] as const;
 export type SourceType = (typeof SOURCE_TYPES)[number];
 

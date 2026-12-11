@@ -324,7 +324,10 @@ export function reportCsv(r: ReportResult): string {
 
 // ----------------------------------------------------------------------------- aging and 1099
 
-/** Documents open as of a date: issued and posted by then, not voided by then, less applications by then. */
+/**
+ * Documents open as of a date: issued and posted by then, not voided by then, less applications
+ * and (invoices) credit memos by then.
+ */
 export async function agingDocs(db: Reader, type: "invoice" | "bill", asOf: string): Promise<AgingDoc[]> {
   const t = type === "invoice" ? org.invoices : org.bills;
   const contactCol = type === "invoice" ? org.invoices.customerId : org.bills.vendorId;
@@ -370,6 +373,31 @@ export async function agingDocs(db: Reader, type: "invoice" | "bill", asOf: stri
     .groupBy(org.paymentApplications.documentId)
     .all();
   const paid = new Map(apps.map((a) => [a.docId, Number(a.total)]));
+  // Credit memos live as of the date: dated by then, posted, and not reversed (removed) by then.
+  const credits =
+    type === "invoice"
+      ? await db
+          .select({
+            docId: org.creditMemos.invoiceId,
+            total: sql<number>`sum(${org.creditMemos.amount})`,
+          })
+          .from(org.creditMemos)
+          .innerJoin(org.journalEntries, eq(org.journalEntries.id, org.creditMemos.entryId))
+          .where(
+            and(
+              inArray(
+                org.creditMemos.invoiceId,
+                live.map((r) => r.id),
+              ),
+              eq(org.journalEntries.status, "posted"),
+              lte(org.creditMemos.date, asOf),
+              sql`not exists (select 1 from journal_entries r where r.id = ${org.journalEntries.reversedByEntryId} and r.status = 'posted' and r.date <= ${asOf})`,
+            ),
+          )
+          .groupBy(org.creditMemos.invoiceId)
+          .all()
+      : [];
+  const credited = new Map(credits.map((c) => [c.docId, Number(c.total)]));
   return live.map((r) => ({
     id: r.id,
     contactId: r.contactId,
@@ -377,7 +405,7 @@ export async function agingDocs(db: Reader, type: "invoice" | "bill", asOf: stri
     number: r.number ?? "",
     issueDate: r.issueDate,
     dueDate: r.dueDate,
-    open: r.total - (paid.get(r.id) ?? 0),
+    open: r.total - (paid.get(r.id) ?? 0) - (credited.get(r.id) ?? 0),
   }));
 }
 

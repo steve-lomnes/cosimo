@@ -175,6 +175,45 @@ test("create an invoice, mark it sent, and record full payment", async ({ page }
   await expect(page.getByText("Globex Corp")).toHaveCount(0);
 });
 
+test("a credit memo closes a short-paid invoice, and removing it reopens the balance", async ({ page }) => {
+  await signIn(page);
+  const base = orgBase(page);
+  await page.goto(`${base}/sales/invoices/new`);
+  await page.getByRole("combobox", { name: "Customer" }).fill("Umbrella Co");
+  await page.getByRole("option", { name: '+ New customer "Umbrella Co"' }).click();
+  await page.getByLabel("Line 1 description").fill("Design work");
+  await page.getByLabel("Line 1 quantity").fill("1");
+  await page.getByLabel("Line 1 rate").fill("1030");
+  await page.getByRole("button", { name: "Save draft" }).click();
+  await page.getByRole("button", { name: "Mark as sent" }).click();
+  await expect(page.getByText("Open", { exact: true }).first()).toBeVisible();
+
+  await page.getByRole("button", { name: "Record payment" }).click();
+  const pay = page.getByRole("dialog");
+  await pay.getByLabel(/^Apply to /).fill("1000");
+  await pick(pay.getByLabel("Deposit to"), "checking", "1000 · Business Checking");
+  await pay.getByRole("button", { name: "Save payment" }).click();
+  await expect(page.getByText("Partly paid", { exact: true }).first()).toBeVisible();
+
+  await page.getByRole("button", { name: "Issue credit memo" }).click();
+  const memo = page.getByRole("dialog");
+  await expect(memo.getByLabel("Amount")).toHaveValue("30.00");
+  await memo.getByLabel("Reason (optional)").fill("Card fee waived");
+  await memo.getByRole("button", { name: "Issue credit memo" }).click();
+  await expect(memo).toHaveCount(0);
+  await expect(page.getByText("Partly paid", { exact: true })).toHaveCount(0);
+  await expect(page.getByText("Paid", { exact: true }).first()).toBeVisible();
+  await expect(page.getByText("Credited", { exact: true })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Credit memos" })).toBeVisible();
+  await expect(page.getByText("· Card fee waived")).toBeVisible();
+
+  page.once("dialog", (d) => d.accept());
+  await page.getByRole("button", { name: "Remove", exact: true }).click();
+  await expect(page.getByText("Partly paid", { exact: true }).first()).toBeVisible();
+  await expect(page.getByText("Removed", { exact: true })).toBeVisible();
+  await expect(page.getByText("Credited", { exact: true })).toHaveCount(0);
+});
+
 test("a new bill can create its vendor from the picker", async ({ page }) => {
   await signIn(page);
   await page.goto(`${orgBase(page)}/expenses/bills/new`);

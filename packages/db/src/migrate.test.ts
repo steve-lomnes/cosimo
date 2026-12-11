@@ -347,6 +347,45 @@ test("0016 adds paid_from to existing reserves as business, with its check, and 
   ).rejects.toThrow(/CHECK/);
 });
 
+test("0017 adds credit memos, and existing invoices get amount_credited 0 and keep their status", async () => {
+  const upTo = orgMigrations.findIndex((m) => m.tag === "0017_credit_memos");
+  expect(upTo).toBeGreaterThan(0);
+  await migrate(client, orgMigrations.slice(0, upTo));
+  await client.execute(
+    "INSERT INTO invoices (id, number, customer_id, issue_date, due_date, status, subtotal, total, amount_paid) VALUES ('i17', 'INV-17', 'c1', '2026-05-01', '2026-05-31', 'partial', 10300, 10300, 10000)",
+  );
+  await client.execute(
+    "INSERT INTO payments (id, direction, contact_id, date, amount, bank_account_id) VALUES ('p17', 'received', 'c1', '2026-05-10', 10000, 'p')",
+  );
+  await client.execute(
+    "INSERT INTO payment_applications (payment_id, document_type, document_id, amount) VALUES ('p17', 'invoice', 'i17', 10000)",
+  );
+  const before = await client.execute("SELECT id, status, total, amount_paid FROM invoices ORDER BY id");
+
+  expect(await migrate(client, orgMigrations.slice(0, upTo + 1))).toEqual(["0017_credit_memos"]);
+  const after = await client.execute(
+    "SELECT id, status, total, amount_paid, amount_credited FROM invoices ORDER BY id",
+  );
+  expect(after.rows.length).toBe(before.rows.length);
+  after.rows.forEach((r, i) => {
+    expect({ ...r }).toMatchObject({ ...before.rows[i], amount_credited: 0 });
+  });
+  expect({ ...after.rows.find((r) => r.id === "i17") }).toMatchObject({
+    status: "partial",
+    amount_paid: 10000,
+  });
+  await client.execute(
+    "INSERT INTO credit_memos (id, invoice_id, date, amount, account_id) VALUES ('cm1', 'i17', '2026-05-12', 300, 'p')",
+  );
+  await expect(
+    client.execute(
+      "INSERT INTO credit_memos (id, invoice_id, date, amount, account_id) VALUES ('cm2', 'i17', '2026-05-12', 0, 'p')",
+    ),
+  ).rejects.toThrow(/CHECK/);
+  const idx = await client.execute("SELECT name FROM pragma_index_list('credit_memos')");
+  expect(idx.rows.map((r) => r.name)).toContain("credit_memos_invoice_idx");
+});
+
 test("0001_known_randall (system) backfills is_sample for the existing demo org by name", async () => {
   const sysDir = mkdtempSync(join(tmpdir(), "cosimo-migrate-sys-"));
   const sysClient = createClient({ url: `file:${join(sysDir, "system.db")}` });

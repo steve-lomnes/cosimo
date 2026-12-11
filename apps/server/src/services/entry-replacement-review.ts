@@ -76,7 +76,7 @@ export async function proposeReplacementTx(
   await assertReversible(tx, entryId, null);
   if (DOCUMENT_SOURCES.includes(orig.source_type as SourceType)) {
     throw conflict(
-      "This entry was created by a document (invoice, bill, or payment). Correct the document instead.",
+      "This entry was created by a document (invoice, bill, payment, or credit memo). Correct the document instead.",
       "document_entry",
     );
   }

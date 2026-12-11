@@ -32,6 +32,8 @@ export interface InvoicePdfData {
     total: number;
     amountPaid: number;
     balanceDue: number;
+    /** Live credit memos on the invoice, each printed as its own row under Paid. */
+    credits?: { date: string; amount: number; reason: string | null }[];
   };
   customer: { name: string; email: string | null; address: Record<string, string> | null };
   lines: { description: string; quantityMilli: number; unitPrice: number; amount: number }[];
@@ -61,6 +63,22 @@ export function formatQuantity(quantityMilli: number): string {
     .padStart(3, "0")
     .replace(/0+$/, "");
   return `${q < 0 ? "-" : ""}${int}${frac ? `.${frac}` : ""}`;
+}
+
+/** The totals block, top to bottom: payments and each credit memo show as negative rows. */
+export function invoiceTotalRows(d: Pick<InvoicePdfData, "invoice">) {
+  const rows: { label: string; amount: number; strong?: boolean }[] = [
+    { label: "Subtotal", amount: d.invoice.subtotal },
+    { label: "Total", amount: d.invoice.total },
+  ];
+  if (d.invoice.amountPaid > 0) rows.push({ label: "Paid", amount: -d.invoice.amountPaid });
+  for (const c of d.invoice.credits ?? [])
+    rows.push({
+      label: `Credit memo ${fmtDate(c.date)}${c.reason ? ` · ${c.reason}` : ""}`,
+      amount: -c.amount,
+    });
+  rows.push({ label: "Balance due", amount: d.invoice.balanceDue, strong: true });
+  return rows;
 }
 
 export function addressLines(addr: Record<string, string> | null | undefined): string[] {
@@ -290,12 +308,11 @@ export async function renderInvoicePdf(d: InvoicePdfData): Promise<Uint8Array> {
   page.drawLine({ start: { x: M, y }, end: { x: W - M, y }, thickness: 0.75, color: RULE });
 
   // Totals
-  const totals: { label: string; value: string; strong?: boolean }[] = [
-    { label: "Subtotal", value: money(d.invoice.subtotal) },
-    { label: "Total", value: money(d.invoice.total) },
-  ];
-  if (d.invoice.amountPaid > 0) totals.push({ label: "Paid", value: money(-d.invoice.amountPaid) });
-  totals.push({ label: "Balance due", value: money(d.invoice.balanceDue), strong: true });
+  const totals = invoiceTotalRows(d).map((t) => ({
+    ...t,
+    label: t.strong ? t.label : truncateText(t.label, f.regular, 9.5, 150),
+    value: money(t.amount),
+  }));
   const totalsH = totals.length * 16 + 22;
   if (y - totalsH < BOTTOM) newPage();
   y -= 18;

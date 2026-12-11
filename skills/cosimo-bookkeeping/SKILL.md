@@ -177,6 +177,9 @@ record, find it with `list_attachments` and link it with `link_attachment`.
    for one already waiting, then propose `record_invoice_payment` with the deposit's
    `transaction_id`. Don't categorize it to income, which would count the revenue twice. A
    partial payment leaves the invoice partial; tell the person about any credit left over.
+   If the customer short-paid on purpose and the person accepts it (a card fee left off a wire, a
+   small discount), record the payment, then propose `propose_credit_memo` for the difference
+   instead of leaving it open; don't propose one without the person's say-so.
    To pay a vendor bill, propose `record_bill_payment` with the account the money moved through
    (bank, credit card, or, when the owner paid personally, an other current liability or owner's
    equity account).

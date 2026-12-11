@@ -559,6 +559,7 @@ describe("MCP", () => {
       "list_bill_payments",
       "list_invoice_payments",
       "record_invoice_payment",
+      "propose_credit_memo",
       "record_bill_payment",
       "create_bill_draft",
       "get_cash_snapshot",
@@ -1865,6 +1866,77 @@ describe("MCP", () => {
       const ro = (await authorize(viewer, await register("Viewer Payment AI"))).tok.body.access_token;
       const v = await call(ro, "record_invoice_payment", { ...base, invoices: [{ invoice: i1.number }] });
       expect(v.isError).toBe(true);
+    });
+
+    test("propose_credit_memo closes a short payment: the default amount and account, after review", async () => {
+      const { cash } = await setup();
+      const inv = await invoice(await customer("Short Pay Customer"), 103_000);
+      const p = await call(token, "record_invoice_payment", {
+        invoices: [{ invoice: inv.number, amount: 100_000 }],
+        date: "2026-07-10",
+        amount: 100_000,
+        account: cash.code,
+        rationale: "Wire for the amount before the card fee",
+      });
+      // The payment waits in review, and it already counts against what the memo may credit.
+      const m = await call(token, "propose_credit_memo", {
+        invoice: inv.number,
+        date: "2026-07-11",
+        reason: "Card fee waived",
+        rationale: "The owner accepted the wire without the card fee",
+      });
+      expect(m.isError).toBe(false);
+      expect(m.structuredContent).toMatchObject({
+        status: "pending_review",
+        invoice_number: inv.number,
+        balance_due_after_approval: 0,
+        credit_memo: { amount: 3_000, account_name: "Refunds and Allowances", reason: "Card fee waived" },
+      });
+      const more = await call(token, "propose_credit_memo", {
+        invoice: inv.id,
+        date: "2026-07-11",
+        rationale: "Again",
+      });
+      expect(more.isError).toBe(true);
+      expect(more.content[0]!.text).toContain("over_applied");
+      const item = await call(token, "get_review_item", {
+        review_item_id: m.structuredContent.review_item_id,
+      });
+      expect(item.structuredContent.payload.credit_memo).toMatchObject({ invoice_number: inv.number });
+      expect(await getInvoice(inv.id)).toMatchObject({ status: "sent", amount_credited: 0 });
+
+      expect((await approve(p.structuredContent.review_item_id)).status).toBe(200);
+      expect((await approve(m.structuredContent.review_item_id)).status).toBe(200);
+      expect(await getInvoice(inv.id)).toMatchObject({
+        status: "paid",
+        amount_paid: 100_000,
+        amount_credited: 3_000,
+        balance_due: 0,
+      });
+      const listed = await call(token, "list_invoices", {
+        customer_id: (await getInvoice(inv.id)).customer_id,
+      });
+      expect(listed.structuredContent.invoices[0]).toMatchObject({ amount_credited: 3_000, balance_due: 0 });
+      const accounts = (await call(token, "get_account_balances", {})).structuredContent.accounts;
+      const expense = accounts.find((a: any) => a.type === "expense");
+      const other = await invoice(await customer("Adjust Customer"), 10_000);
+      const adj = await call(token, "propose_credit_memo", {
+        invoice: other.number,
+        amount: 2_500,
+        date: "2026-07-12",
+        account: expense.code,
+        rationale: "Price adjustment",
+      });
+      expect(adj.structuredContent.credit_memo).toMatchObject({ amount: 2_500, account_id: expense.id });
+      const w = await call(token, "withdraw_proposal", {
+        review_item_id: adj.structuredContent.review_item_id,
+        rationale: "Wrong amount",
+      });
+      expect(w.structuredContent.status).toBe("withdrawn");
+      const after = await getInvoice(other.id);
+      expect(after).toMatchObject({ status: "sent", amount_credited: 0, balance_due: 10_000 });
+      expect(after.credit_memos[0].voided_at).toBeTruthy();
+      expect((await owner.json("POST", api("/verify"))).body.ok).toBe(true);
     });
   });
   describe("record_bill_payment", () => {

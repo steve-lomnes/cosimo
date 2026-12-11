@@ -23,12 +23,18 @@ import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lt, or, sql } from 
 import type { AppContext } from "../context.ts";
 import { hashToken } from "../crypto.ts";
 import { ApiError, badRequest, conflict, forbidden, notFound, unprocessable } from "../http/errors.ts";
-import { createAccountTx } from "./accounts.ts";
+import { createAccountTx, ensureRefundsAccountTx, freeCode } from "./accounts.ts";
 import type { ActorInfo } from "./actor.ts";
 import { appendAudit } from "./audit.ts";
 import { suggestPayoutMatchesTx } from "./banking.ts";
 import { mustGetContact } from "./contacts.ts";
-import { issuePayLinkTx, mustGetInvoice, type PayLinker, recordPaymentTx } from "./documents.ts";
+import {
+  invoiceBalance,
+  issuePayLinkTx,
+  mustGetInvoice,
+  type PayLinker,
+  recordPaymentTx,
+} from "./documents.ts";
 import { accountMap, settingsRow, submitEntryTx } from "./ledger.ts";
 import {
   type CreateSessionInput,
@@ -349,14 +355,6 @@ async function deleteEndpoint(ctx: AppContext, old: StripeSecrets | null, orgId:
   }
 }
 
-async function freeCode(tx: OrgTx, start: number) {
-  const used = new Set(
-    (await tx.select({ code: org.accounts.code }).from(org.accounts).all()).map((r) => r.code),
-  );
-  for (let c = start; c < start + 1000; c++) if (!used.has(String(c))) return String(c);
-  throw conflict("No free account code for the online payment accounts.");
-}
-
 /** On first setup: a Stripe Clearing asset, and the Bank and Merchant Fees expense (reused when present). */
 async function ensureAccountsTx(
   tx: OrgTx,
@@ -428,25 +426,7 @@ async function ensureAdjustmentAccountsTx(
         "The refunds account must be an active income or expense account.",
         "invalid_account",
       );
-  } else {
-    const income = await tx
-      .select()
-      .from(org.accounts)
-      .where(and(eq(org.accounts.isActive, true), eq(org.accounts.type, "income")))
-      .all();
-    refund =
-      (income.find((x) => x.code === "4050") ?? income.find((x) => /^refunds and allowances$/i.test(x.name)))
-        ?.id ??
-      (
-        await createAccountTx(tx, orgId, a, {
-          code: await freeCode(tx, 4050),
-          name: "Refunds and Allowances",
-          type: "income",
-          description:
-            "Refunds given to customers, reducing revenue. Online payment refunds are debited here.",
-        })
-      ).id;
-  }
+  } else refund = await ensureRefundsAccountTx(tx, orgId, a);
   if (chargeback) {
     const c = accts.get(chargeback);
     if (!c?.isActive || c.type !== "expense")
@@ -604,8 +584,8 @@ export function payUrl(ctx: AppContext, orgId: string, inv: Pick<InvoiceRow, "id
 }
 
 /** A balance due Stripe can't take online: more than nothing, but under the Checkout minimum. */
-export function belowOnlineMinimum(inv: Pick<InvoiceRow, "total" | "amountPaid">) {
-  const balance = inv.total - inv.amountPaid;
+export function belowOnlineMinimum(inv: Pick<InvoiceRow, "total" | "amountPaid" | "amountCredited">) {
+  const balance = invoiceBalance(inv);
   return balance > 0 && balance < MIN_ONLINE_PAYMENT_CENTS;
 }
 
@@ -752,7 +732,7 @@ export async function openPayLink(
     inv = await mustGetInvoice(h.db, inv.id);
   }
   if (inv.status === "draft" || inv.status === "void") return page("unavailable");
-  const balance = inv.total - inv.amountPaid;
+  const balance = invoiceBalance(inv);
   if (inv.status === "paid" || balance <= 0) return page("paid");
   if (inv.onlinePayStatus === "processing") return page("processing");
   if (opts.returned === "cancel") return page("cancelled");
@@ -789,7 +769,7 @@ export async function openPayLink(
       return page(after.status === "paid" ? "paid" : "processing");
     }
   }
-  const balanceNow = inv.total - inv.amountPaid;
+  const balanceNow = invoiceBalance(inv);
   if (balanceNow <= 0) return page("paid");
 
   const url = payUrl(ctx, orgId, inv);
@@ -1039,7 +1019,7 @@ function mismatch(inv: InvoiceRow | null, gross: number, currency: string): stri
   if (inv.status === "void")
     return `Invoice ${inv.number} is void; the online payment stays as customer credit.`;
   if (inv.status === "draft") return `Invoice ${inv.number} is not posted yet.`;
-  const balance = inv.total - inv.amountPaid;
+  const balance = invoiceBalance(inv);
   if (inv.status === "paid" || balance <= 0)
     return `Invoice ${inv.number} is already paid; the online payment stays as customer credit.`;
   if (currency !== inv.currency) return `The payment is in ${currency}, the invoice in ${inv.currency}.`;
@@ -1124,7 +1104,7 @@ async function recordSucceededTx(
     const off = mismatch(inv, r.gross, r.currency);
     // An open invoice gets up to its balance; an overpayment's rest stays as credit once approved.
     const applyAmount =
-      inv && (!off || off.startsWith("Overpayment")) ? Math.min(r.gross, inv.total - inv.amountPaid) : 0;
+      inv && (!off || off.startsWith("Overpayment")) ? Math.min(r.gross, invoiceBalance(inv)) : 0;
     let reason = off;
     const lock = checkLock(r.paidAt, s, { actor: STRIPE_ACTOR.actor, role: STRIPE_ACTOR.role });
     if (!reason && !lock.ok) reason = `The payment date ${r.paidAt} is in a locked period.`;

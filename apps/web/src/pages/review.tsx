@@ -354,6 +354,14 @@ function ReviewCard({
       amount: number;
       applications: { document_type: string; document_number: string; amount: number }[];
     };
+    credit_memo?: {
+      invoice_number: string;
+      customer_name: string;
+      date: string;
+      amount: number;
+      account_name: string;
+      reason: string | null;
+    };
     from_date?: string;
     to_date?: string;
     action?: "create" | "update" | "pause" | "resume";
@@ -613,6 +621,21 @@ function ReviewCard({
                 <strong>{payload.payment.contact_name}</strong> · {money(payload.payment.amount)}
               </p>
               <PaymentApplications payment={payload.payment} showCredit />
+            </div>
+          )}
+          {item.item_type === "journal_entry" && payload.credit_memo && (
+            <div className="text-sm">
+              <p>
+                Credit memo on {payload.credit_memo.invoice_number} for{" "}
+                <strong>{payload.credit_memo.customer_name}</strong> · {money(payload.credit_memo.amount)}
+              </p>
+              <p className="text-xs text-zinc-600 dark:text-zinc-400">
+                {fmtDate(payload.credit_memo.date)} · {payload.credit_memo.account_name}
+                {payload.credit_memo.reason && ` · ${payload.credit_memo.reason}`}
+              </p>
+              <p className="mt-1 text-xs text-zinc-500">
+                Approving lowers the invoice's balance due by this amount, without a payment.
+              </p>
             </div>
           )}
           {item.item_type === "recurring_template" && payload.template && (

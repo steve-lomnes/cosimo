@@ -734,6 +734,7 @@ export function InvoicePage() {
   const navigate = useNavigate();
   const [editing, setEditing] = useState(false);
   const [paying, setPaying] = useState(false);
+  const [crediting, setCrediting] = useState(false);
   const [sending, setSending] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
   const q = useQuery({
@@ -776,6 +777,16 @@ export function InvoicePage() {
       if (a === "delete") return navigate({ to: "/o/$orgId/sales/invoices", params: { orgId } });
       await refresh();
     },
+  });
+  const removeMemo = useMutation({
+    mutationFn: (creditMemoId: string) =>
+      unwrap(
+        api.POST("/api/v1/orgs/{orgId}/invoices/{invoiceId}/credit-memos/{creditMemoId}/remove", {
+          params: { path: { orgId, invoiceId, creditMemoId } },
+          body: {},
+        }),
+      ),
+    onSuccess: refresh,
   });
   if (q.isLoading) return <Loading />;
   if (!q.data) return <ErrorText error={q.error} />;
@@ -838,6 +849,11 @@ export function InvoicePage() {
             {canWrite && (inv.status === "sent" || inv.status === "partial") && (
               <Button onClick={() => setPaying(true)}>Record payment</Button>
             )}
+            {canWrite && (inv.status === "sent" || inv.status === "partial") && !pending && (
+              <Button variant="secondary" onClick={() => setCrediting(true)}>
+                Issue credit memo
+              </Button>
+            )}
             {canWrite && (
               <Link to="/o/$orgId/sales/invoices/recurring/new" params={{ orgId }} search={{ from: inv.id }}>
                 <Button variant="secondary">Make recurring</Button>
@@ -884,6 +900,12 @@ export function InvoicePage() {
             <dd className="text-right num">{money(inv.total)}</dd>
             <dt>Paid</dt>
             <dd className="text-right num">{money(inv.amount_paid)}</dd>
+            {inv.amount_credited > 0 && (
+              <>
+                <dt>Credited</dt>
+                <dd className="text-right num">{money(inv.amount_credited)}</dd>
+              </>
+            )}
             <dt className="font-semibold">Balance due</dt>
             <dd className="text-right font-semibold num">{money(inv.balance_due)}</dd>
           </dl>
@@ -907,6 +929,58 @@ export function InvoicePage() {
                 </li>
               ))}
             </ul>
+          </Card>
+        )}
+        {inv.credit_memos.length > 0 && (
+          <Card title="Credit memos">
+            <ul className="divide-y divide-zinc-100 text-sm dark:divide-zinc-800">
+              {inv.credit_memos.map((m) => (
+                <li key={m.id} className="flex flex-wrap items-center justify-between gap-2 py-1.5">
+                  <span className="flex flex-wrap items-center gap-2">
+                    {fmtDate(m.date)}
+                    {m.reason && <span className="text-zinc-600 dark:text-zinc-400">· {m.reason}</span>}
+                    {m.voided_at ? (
+                      <Badge tone="red">Removed</Badge>
+                    ) : (
+                      m.entry_status === "pending_review" && <Badge tone="amber">Waiting for review</Badge>
+                    )}
+                    {m.entry_id && (
+                      <Link
+                        to="/o/$orgId/accounting/entries/$entryId"
+                        params={{ orgId, entryId: m.entry_id }}
+                        className="underline"
+                      >
+                        View entry
+                      </Link>
+                    )}
+                  </span>
+                  <span className="flex items-center gap-2">
+                    <span className={m.voided_at ? "num text-zinc-500 line-through" : "num"}>
+                      {money(m.amount)}
+                    </span>
+                    {canWrite && !m.voided_at && (
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        className="text-red-700"
+                        loading={removeMemo.isPending && removeMemo.variables === m.id}
+                        onClick={() => {
+                          if (
+                            window.confirm(
+                              "Remove this credit memo? Its entry is reversed and the balance reopens.",
+                            )
+                          )
+                            removeMemo.mutate(m.id);
+                        }}
+                      >
+                        Remove
+                      </Button>
+                    )}
+                  </span>
+                </li>
+              ))}
+            </ul>
+            <ErrorText error={removeMemo.error} />
           </Card>
         )}
         <Card title="Details">
@@ -998,6 +1072,17 @@ export function InvoicePage() {
           }}
         />
       )}
+      {crediting && (
+        <CreditMemoModal
+          invoice={inv}
+          onClose={() => setCrediting(false)}
+          onDone={async (m) => {
+            setCrediting(false);
+            if (m) setMsg(m);
+            await refresh();
+          }}
+        />
+      )}
       {sending && (
         <SendModal
           invoice={inv}
@@ -1072,6 +1157,104 @@ function SendModal({
           {(id) => <Textarea id={id} rows={4} value={message} onChange={(e) => setMessage(e.target.value)} />}
         </Field>
         <ErrorText error={send.error} />
+      </div>
+    </Modal>
+  );
+}
+
+/** A credit memo on this invoice: lowers the balance due and posts Refunds and Allowances / AR. */
+function CreditMemoModal({
+  invoice,
+  onClose,
+  onDone,
+}: {
+  invoice: Invoice;
+  onClose: () => void;
+  onDone: (msg: string | null) => void;
+}) {
+  const orgId = useOrgId();
+  const accounts = useAccounts(orgId);
+  const [amount, setAmount] = useState(centsToDecimal(invoice.balance_due));
+  const [date, setDate] = useState(todayIso());
+  const [account, setAccount] = useState("");
+  const [reason, setReason] = useState("");
+  // The server's default: Refunds and Allowances, found by code or name (created when missing).
+  const refunds = accounts.data?.find(
+    (a) =>
+      a.is_active && a.type === "income" && (a.code === "4050" || /^refunds and allowances$/i.test(a.name)),
+  );
+  const chosen = account || refunds?.id || "";
+  const amt = tryParseCents(amount || "0");
+  const over = amt != null && amt > invoice.balance_due;
+  const save = useMutation({
+    mutationFn: () =>
+      unwrap(
+        api.POST("/api/v1/orgs/{orgId}/invoices/{invoiceId}/credit-memos", {
+          params: { path: { orgId, invoiceId: invoice.id } },
+          body: { date, amount: amt ?? 0, account_id: chosen || null, reason: reason.trim() || null },
+        }),
+      ),
+    onSuccess: (r) => onDone(r.review ? `Waiting in the review queue: ${r.review.reason}` : null),
+  });
+  return (
+    <Modal
+      open
+      onClose={onClose}
+      title={`Credit memo on ${invoice.number}`}
+      footer={
+        <>
+          <Button variant="secondary" onClick={onClose}>
+            Cancel
+          </Button>
+          <Button
+            loading={save.isPending}
+            disabled={!amt || amt <= 0 || over || !date}
+            onClick={() => save.mutate()}
+          >
+            Issue credit memo
+          </Button>
+        </>
+      }
+    >
+      <div className="space-y-3">
+        <p className="text-sm text-zinc-600 dark:text-zinc-400">
+          Lowers what {invoice.customer_name} owes without a payment, for example a short payment you accept
+          or a price adjustment. Balance due: {money(invoice.balance_due)}.
+        </p>
+        <div className="grid gap-3 sm:grid-cols-2">
+          <Field label="Amount" error={over ? "More than the balance due." : null}>
+            {(id) => (
+              <Input
+                id={id}
+                inputMode="decimal"
+                className="num"
+                value={amount}
+                onChange={(e) => setAmount(e.target.value)}
+              />
+            )}
+          </Field>
+          <Field label="Date">
+            {(id) => <Input id={id} type="date" value={date} onChange={(e) => setDate(e.target.value)} />}
+          </Field>
+        </div>
+        <Field label="Account">
+          {(id) => (
+            <AccountSelect
+              id={id}
+              accounts={accounts.data ?? []}
+              types={["income", "expense"]}
+              value={chosen}
+              onChange={setAccount}
+              placeholder="Refunds and Allowances (created on save)"
+            />
+          )}
+        </Field>
+        <Field label="Reason (optional)" hint="Printed on the invoice">
+          {(id) => (
+            <Input id={id} value={reason} maxLength={500} onChange={(e) => setReason(e.target.value)} />
+          )}
+        </Field>
+        <ErrorText error={save.error} />
       </div>
     </Modal>
   );

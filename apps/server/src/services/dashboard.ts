@@ -8,6 +8,7 @@ import { addDays, diffDays, fiscalYearStart, today } from "@cosimo/shared";
 import { and, asc, count, eq, inArray, isNull, ne } from "drizzle-orm";
 import { type SyncStatusView, syncStatusView } from "./bank-sync.ts";
 import { listBankAccounts } from "./banking.ts";
+import { invoiceBalance } from "./documents.ts";
 import { accountMap, settingsRow } from "./ledger.ts";
 import { receiptsToBookCount, staleReceiptCount } from "./receipts.ts";
 import { runReport } from "./reports.ts";
@@ -145,6 +146,7 @@ export async function dashboard(db: Reader, orgId: string, asOf = today()): Prom
       dueDate: org.invoices.dueDate,
       total: org.invoices.total,
       amountPaid: org.invoices.amountPaid,
+      amountCredited: org.invoices.amountCredited,
     })
     .from(org.invoices)
     .innerJoin(org.contacts, eq(org.contacts.id, org.invoices.customerId))
@@ -152,14 +154,14 @@ export async function dashboard(db: Reader, orgId: string, asOf = today()): Prom
     .orderBy(asc(org.invoices.dueDate), asc(org.invoices.number))
     .all();
   const overdue = invoices
-    .filter((i) => i.dueDate < asOf && i.total - i.amountPaid > 0)
+    .filter((i) => i.dueDate < asOf && invoiceBalance(i) > 0)
     .map((i) => ({
       id: i.id,
       number: i.number,
       customer_name: i.customerName,
       due_date: i.dueDate,
       days_overdue: diffDays(asOf, i.dueDate),
-      balance_due: i.total - i.amountPaid,
+      balance_due: invoiceBalance(i),
     }));
   const topOverdue = [...overdue]
     .sort((a, b) => b.balance_due - a.balance_due || a.due_date.localeCompare(b.due_date))

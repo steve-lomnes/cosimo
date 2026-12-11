@@ -1,12 +1,14 @@
 /**
  * Cash-basis derivation (SPEC §6.2). The ledger is accrual; cash-basis balances are the accrual
  * balances plus an adjustment that
- *   1. removes every invoice and bill entry (and their void reversals), and
+ *   1. removes every invoice, bill and credit memo entry (and their void and removal reversals), and
  *   2. for each live payment application, recognizes its amount on the application date across the
  *      document's non-control lines in proportion to their amounts, and releases the matching part of
  *      the payment's AR/AP line.
- * Every adjustment is balanced, so cash-basis reports still tie out. Entries without a source document
- * are identical on both bases.
+ * A credit memo (#149) moves no cash, so it has no cash-basis effect: its Refunds and Allowances /
+ * AR entry is removed, and the credited part of the invoice is never paid, so it is never recognized
+ * as income either. Every adjustment is balanced, so cash-basis reports still tie out. Entries
+ * without a source document are identical on both bases.
  */
 import { type OrgDb, type OrgTx, org } from "@cosimo/db";
 import { and, eq, gte, inArray, isNull, lte, type SQL, sql } from "drizzle-orm";
@@ -49,7 +51,7 @@ export async function cashAdjustments(db: Reader, range: { from?: string | null;
   // 1. Remove document entries dated in range.
   const conds: SQL[] = [
     eq(org.journalEntries.status, "posted"),
-    inArray(org.journalEntries.sourceType, ["invoice", "bill"]),
+    inArray(org.journalEntries.sourceType, ["invoice", "bill", "credit_memo"]),
   ];
   if (range.from) conds.push(gte(org.journalEntries.date, range.from));
   if (range.to) conds.push(lte(org.journalEntries.date, range.to));

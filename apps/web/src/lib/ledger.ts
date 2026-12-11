@@ -65,6 +65,7 @@ export const SOURCE_LABEL: Record<string, string> = {
   owner_draw: "Owner draw",
   reserve_true_up: "Reserve true-up",
   reserve_payment: "Reserve payment",
+  credit_memo: "Credit memo",
 };
 
-export const DOCUMENT_SOURCES = ["invoice", "invoice_payment", "bill", "bill_payment"];
+export const DOCUMENT_SOURCES = ["invoice", "invoice_payment", "bill", "bill_payment", "credit_memo"];

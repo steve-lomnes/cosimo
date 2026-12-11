@@ -182,6 +182,41 @@ export async function createAccountTx(tx: OrgTx, orgId: string, a: ActorInfo, in
   return created;
 }
 
+/** The first account code from `start` that no account uses, for accounts Cosimo creates itself. */
+export async function freeCode(tx: OrgTx, start: number) {
+  const used = new Set(
+    (await tx.select({ code: org.accounts.code }).from(org.accounts).all()).map((r) => r.code),
+  );
+  for (let c = start; c < start + 1000; c++) if (!used.has(String(c))) return String(c);
+  throw conflict("No free account code for the account Cosimo needs to create.");
+}
+
+/**
+ * The 4050 Refunds and Allowances income account (reduces revenue): an active income account with
+ * that code, else one with that name, created when there is none. Online payment refunds and
+ * credit memos are debited here by default.
+ */
+export async function ensureRefundsAccountTx(tx: OrgTx, orgId: string, a: ActorInfo) {
+  const income = await tx
+    .select()
+    .from(org.accounts)
+    .where(and(eq(org.accounts.isActive, true), eq(org.accounts.type, "income")))
+    .all();
+  return (
+    (income.find((x) => x.code === "4050") ?? income.find((x) => /^refunds and allowances$/i.test(x.name)))
+      ?.id ??
+    (
+      await createAccountTx(tx, orgId, a, {
+        code: await freeCode(tx, 4050),
+        name: "Refunds and Allowances",
+        type: "income",
+        description:
+          "Refunds and credits given to customers, reducing revenue. Online payment refunds and credit memos are debited here.",
+      })
+    ).id
+  );
+}
+
 /**
  * Update an account. A sub-account takes its parent's type, subtype, and tax line, and whatever
  * this account ends up with cascades to its whole subtree (one audit entry per changed account).

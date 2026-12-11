@@ -6,6 +6,7 @@ import {
   formatQuantity,
   hexToRgb,
   type InvoicePdfData,
+  invoiceTotalRows,
   type ReportPdfData,
   renderInvoicePdf,
   renderReportPdf,
@@ -180,6 +181,29 @@ describe("renderInvoicePdf", () => {
     d.invoice.amountPaid = 10_000;
     d.invoice.balanceDue = d.invoice.total - 10_000;
     await load(await renderInvoicePdf(d));
+  });
+
+  test("each credit memo is a negative row under Paid, and the balance due nets them", async () => {
+    const d = invoice();
+    d.invoice.amountPaid = 60_000;
+    d.invoice.credits = [
+      { date: "2026-02-10", amount: 20_000, reason: "Card fee waived" },
+      { date: "2026-02-12", amount: 10_000, reason: null },
+    ];
+    d.invoice.balanceDue = 0;
+    d.invoice.status = "paid";
+    expect(invoiceTotalRows(d)).toEqual([
+      { label: "Subtotal", amount: 90_000 },
+      { label: "Total", amount: 90_000 },
+      { label: "Paid", amount: -60_000 },
+      { label: `Credit memo ${fmtDate("2026-02-10")} · Card fee waived`, amount: -20_000 },
+      { label: `Credit memo ${fmtDate("2026-02-12")}`, amount: -10_000 },
+      { label: "Balance due", amount: 0, strong: true },
+    ]);
+    d.invoice.credits[0]!.reason = "A very long reason ".repeat(20);
+    expect((await load(await renderInvoicePdf(d))).getPageCount()).toBe(1);
+    // No credits, no rows.
+    expect(invoiceTotalRows(invoice()).map((r) => r.label)).toEqual(["Subtotal", "Total", "Balance due"]);
   });
 });
 

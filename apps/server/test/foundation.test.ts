@@ -327,8 +327,16 @@ describe("SecretBox", () => {
     const enc = box.encrypt("plaid-secret");
     expect(enc).not.toContain("plaid-secret");
     expect(box.decrypt(enc)).toBe("plaid-secret");
-    const tampered = `${enc.slice(0, -2)}${enc.endsWith("A") ? "B" : "A"}A`;
-    expect(() => box.decrypt(tampered)).toThrow();
+    // Flip a bit in the decoded bytes: editing base64 characters can be a no-op (#154).
+    const sep = enc.lastIndexOf(":");
+    const flip = (fromEnd: boolean) => {
+      const data = Buffer.from(enc.slice(sep + 1), "base64url");
+      const i = fromEnd ? data.length - 1 : 0;
+      data[i] = (data[i] ?? 0) ^ 1;
+      return `${enc.slice(0, sep + 1)}${data.toString("base64url")}`;
+    };
+    expect(() => box.decrypt(flip(false))).toThrow(); // ciphertext
+    expect(() => box.decrypt(flip(true))).toThrow(); // auth tag
     const other = new SecretBox(Buffer.alloc(32, 8).toString("base64"));
     expect(() => other.decrypt(enc)).toThrow();
   });

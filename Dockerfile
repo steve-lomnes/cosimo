@@ -6,7 +6,7 @@
 # The builder always runs on the build host's platform and cross-compiles for TARGETARCH with
 # `bun build --compile --target`, so multi-arch builds need no QEMU emulation.
 
-FROM --platform=$BUILDPLATFORM oven/bun:1.4.5@sha256:3aa040e5445efa09d75bb428a64ba50db13e2b3ac9b6b0c7f145615f62b2ee18 AS builder
+FROM --platform=$BUILDPLATFORM oven/bun:1.5.0@sha256:01967713f1169462f5d7a800801b3371a1061262bb44b9425a9049cee5d8eed8 AS builder
 ARG TARGETARCH
 # Baked into the binary as the reported version/commit (packages/shared/src/distribution.ts).
 # Unset, the binary reports the dev version and never checks for updates.
